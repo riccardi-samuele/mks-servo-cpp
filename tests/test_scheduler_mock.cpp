@@ -327,3 +327,114 @@ TEST_CASE("Scheduler: ten back-to-back single-move runs do not hang "
         REQUIRE(h.state()->status.load() == MoveStatus::Completed);
     }
 }
+
+TEST_CASE("A failed predecessor cannot release any trigger or a transitive successor") {
+    for (int kind = 0; kind < 4; ++kind) {
+        Transport closed;
+        RawDriver raw(closed);
+        Motor unavailable(raw);
+        MockRig b, c;
+        Scheduler s;
+        s.add(unavailable);
+        s.add(*b.motor);
+        s.add(*c.motor);
+        auto first = s.move(unavailable, 90, {});
+        auto second = s.move(*b.motor, 90, {});
+        switch (kind) {
+            case 0: second.after(first); break;
+            case 1: second.at_progress(first, 0.5); break;
+            case 2: second.at_time_after_start(first, 1); break;
+            case 3: second.at_time_before_end(first, 2); break;
+        }
+        auto last = s.move(*c.motor, 90, {}).after(second);
+        CHECK(s.run() != MotorStatusEx::OK);
+        CHECK(second.state()->status.load() == MoveStatus::Failed);
+        CHECK(last.state()->status.load() == MoveStatus::Failed);
+        CHECK(b.target.load() == 0);
+        CHECK(c.target.load() == 0);
+    }
+}
+
+TEST_CASE("Independent plans do not inherit failures and handles survive until reset") {
+    Transport closed;
+    RawDriver raw(closed);
+    Motor unavailable(raw);
+    MockRig rig;
+    Scheduler s;
+    s.add(unavailable);
+    s.add(*rig.motor);
+    auto old = s.move(unavailable, 90, {});
+    REQUIRE(s.run() != MotorStatusEx::OK);
+    s.move(*rig.motor, 90, {});
+    CHECK(s.run() == MotorStatusEx::OK);
+    CHECK(old.state()->status.load() == MoveStatus::Failed);
+    CHECK(rig.target.load() == 4096);
+}
+
+TEST_CASE("Cycles including implicit FIFO edges are rejected before dispatch") {
+    MockRig a, b;
+    Scheduler s;
+    s.add(*a.motor);
+    s.add(*b.motor);
+    auto first = s.move(*a.motor, 90, {});
+    auto next = s.move(*a.motor, 90, {});
+    auto other = s.move(*b.motor, 90, {}).after(next);
+    first.after(other);
+    CHECK(s.run() != MotorStatusEx::OK);
+    CHECK(a.target.load() == 0);
+    CHECK(b.target.load() == 0);
+}
+
+TEST_CASE("A worker acknowledges the end of each plan even with zero rest") {
+    MockRig a, b;
+    Scheduler s;
+    s.add(*a.motor);
+    s.add(*b.motor);
+    s.set_motor_profile(*a.motor, MotorProfile{0, 0, 0, 1, 40});
+    for (int i = 0; i < 100; ++i) {
+        s.reset();
+        s.move(*a.motor, 90, {});
+        REQUIRE(s.run() == MotorStatusEx::OK);
+    }
+    CHECK(a.target.load() == 409600);
+    CHECK(b.target.load() == 0);
+}
+
+TEST_CASE("Scheduler rejects triggers from another plan and invalid progress") {
+    MockRig a;
+    Scheduler s, foreign;
+    s.add(*a.motor);
+    foreign.add(*a.motor);
+    auto h = foreign.move(*a.motor, 90, {});
+    s.move(*a.motor, 90, {}).after(h);
+    CHECK(s.run() == MotorStatusEx::InvalidArg);
+    auto u = s.move(*a.motor, 90, {});
+    s.move(*a.motor, 90, {}).at_progress(u, 1.01);
+    CHECK(s.run() == MotorStatusEx::InvalidArg);
+    s.move(*a.motor, 90, {}).after(u);
+    CHECK(s.run() == MotorStatusEx::InvalidArg);
+    CHECK(a.target.load() == 0);
+}
+
+TEST_CASE("Scheduler abort cancels timed dependents and waits for stop ACKs") {
+    MockRig a, b;
+    Scheduler s;
+    s.add(*a.motor);
+    s.add(*b.motor);
+    auto first = s.move(*a.motor, 90, {});
+    auto second = s.move(*b.motor, 90, {}).at_time_after_start(first, 5000);
+    MotorStatusEx result{};
+    std::thread runner([&]{ result = s.run(); });
+    while (first.state()->status.load() != MoveStatus::Completed)
+        std::this_thread::yield();
+    s.abort();
+    runner.join();
+    CHECK(s.stop_acknowledged());
+    CHECK(result == MotorStatusEx::Cancelled);
+    CHECK(second.state()->result == MotorStatusEx::Cancelled);
+    CHECK(b.target.load() == 0);
+    s.reset();
+    s.move(*b.motor, 90, {});
+    CHECK(s.run() == MotorStatusEx::OK);
+    CHECK(b.target.load() == 4096);
+}

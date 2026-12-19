@@ -30,7 +30,7 @@
 // Threading:
 //   - One worker thread per registered Motor. Worker owns the Transport,
 //     so no cross-thread bus contention is possible.
-//   - Workers spin-wait on dependencies (sub-microsecond latency).
+//   - Workers yield while dependencies are pending.
 //   - Workers spin-poll their own encoder during a move (~1 ms per poll
 //     at 256k baud); progress is published as a fraction in [0, 1].
 //   - On error, the worker marks its move as failed and stops; the main
@@ -40,8 +40,7 @@
 //   - MoveState is alignas(64) to avoid false sharing between workers on
 //     different motors.
 //   - No allocation in the hot path; the move pool is reserved up-front.
-//   - Spin-wait on dependencies (not condition_variable) — measured trigger
-//     latency is < 1 μs.
+//   - One condition-variable barrier per plan, outside the polling loop.
 
 #ifndef MKS_SERVO_SCHEDULER_HPP
 #define MKS_SERVO_SCHEDULER_HPP
@@ -49,6 +48,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <ctime>
 #include <memory>
 #include <thread>
@@ -151,6 +153,11 @@ struct alignas(64) MoveState {
     int          predispatch_drain_ms = 5;   // defensive flush before dispatch
     int          inter_move_rest_us = 100'000; // post-move worker rest on this bus
 
+    // FIFO ordering remains mandatory when a cross-bus trigger is installed.
+    MoveState* previous = nullptr;
+    unsigned visit = 0;  // iterative cycle check, used only before publication
+    MotorStatusEx result = MotorStatusEx::OK;  // inspect after run()
+
     // Trigger condition (one ref + one value)
     TriggerKind  trigger_kind = TriggerKind::None;
     MoveState*   trigger_ref  = nullptr;
@@ -178,7 +185,7 @@ public:
     // Wait for the other move to complete before dispatching this one.
     MoveHandle& after(const MoveHandle& other) noexcept {
         state_->trigger_kind = TriggerKind::AfterCompleted;
-        state_->trigger_ref  = other.state_;
+        state_->trigger_ref  = reference(other);
         state_->trigger_val  = 0.0;
         return *this;
     }
@@ -187,7 +194,7 @@ public:
     // commanded delta. Encoder-based trigger.
     MoveHandle& at_progress(const MoveHandle& other, double fraction) noexcept {
         state_->trigger_kind = TriggerKind::AtProgress;
-        state_->trigger_ref  = other.state_;
+        state_->trigger_ref  = reference(other);
         state_->trigger_val  = fraction;
         return *this;
     }
@@ -196,7 +203,7 @@ public:
     // dispatch start.
     MoveHandle& at_time_after_start(const MoveHandle& other, double ms) noexcept {
         state_->trigger_kind = TriggerKind::AtTimeAfterStart;
-        state_->trigger_ref  = other.state_;
+        state_->trigger_ref  = reference(other);
         state_->trigger_val  = ms;
         return *this;
     }
@@ -207,7 +214,7 @@ public:
     // behaves like at_time_after_start with 0).
     MoveHandle& at_time_before_end(const MoveHandle& other, double ms) noexcept {
         state_->trigger_kind = TriggerKind::AtTimeBeforeEnd;
-        state_->trigger_ref  = other.state_;
+        state_->trigger_ref  = reference(other);
         state_->trigger_val  = ms;
         return *this;
     }
@@ -224,7 +231,13 @@ public:
 
 private:
     friend class Scheduler;
-    explicit MoveHandle(MoveState* s) noexcept : state_(s) {}
+    MoveHandle(MoveState* s, const std::shared_ptr<int>& plan) noexcept
+        : plan_(plan), state_(s) {}
+    MoveState* reference(const MoveHandle& other) const noexcept {
+        return !plan_.expired() && plan_.lock() == other.plan_.lock()
+            ? other.state_ : nullptr;
+    }
+    std::weak_ptr<int> plan_;
     MoveState* state_;
 };
 
@@ -234,28 +247,35 @@ public:
     // Create an empty scheduler.
     Scheduler() = default;
 
-    // Move-only; destructor joins workers.
+    // The scheduler owns live threads and cannot be copied or moved.
     Scheduler(const Scheduler&) = delete;
     Scheduler& operator=(const Scheduler&) = delete;
 
     ~Scheduler() {
-        shutdown_.store(true, std::memory_order_release);
-        release_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            shutdown_ = true;
+        }
+        changed_.notify_all();
         for (auto& w : workers_) if (w.joinable()) w.join();
     }
 
     // Register a motor with the scheduler. The motor must outlive the
     // scheduler. Spawns a worker thread for this motor.
     //
-    // Returns the motor index, which is also the index into `worker_status_`.
+    // Re-registering the same Motor returns its existing index.
     std::size_t add(Motor& m) {
+        for (std::size_t i = 0; i < motors_.size(); ++i)
+            if (motors_[i] == &m) return i;
         const std::size_t idx = motors_.size();
         motors_.push_back(&m);
         per_motor_queues_.emplace_back();
         per_motor_last_state_.push_back(nullptr);
         per_motor_profile_.emplace_back();  // default profile
         // The worker uses motors_[idx] and per_motor_queues_[idx].
-        workers_.emplace_back([this, idx]{ this->worker_loop(idx); });
+        workers_.emplace_back([this, idx, seen = generation_]{
+            worker_loop(idx, seen);
+        });
         return idx;
     }
 
@@ -340,6 +360,7 @@ public:
         }
         if (idx == SIZE_MAX) std::abort();  // caller bug: motor not registered
 
+        if (!plan_) plan_ = std::make_shared<int>(0);  // identity only, no move ownership
         // Allocate a new MoveState in the pool
         pool_.emplace_back(std::make_unique<MoveState>());
         MoveState* s = pool_.back().get();
@@ -359,6 +380,8 @@ public:
             s->expected_duration_ms = (abs_deg / 90.0) * prof.t_90deg_ms;
         }
 
+        if (stack_.capacity() < pool_.size() - begin_) stack_.reserve(pool_.capacity());
+        s->previous = per_motor_last_state_[idx];
         // Default dependency: previous move on same motor
         if (per_motor_last_state_[idx] != nullptr) {
             s->trigger_kind = TriggerKind::AfterCompleted;
@@ -367,7 +390,7 @@ public:
 
         per_motor_queues_[idx].push_back(s);
         per_motor_last_state_[idx] = s;
-        return MoveHandle{s};
+        return MoveHandle{s, plan_};
     }
 
     // Set an expected duration for moves on this motor, used by
@@ -377,77 +400,62 @@ public:
         h.state_->expected_duration_ms = ms;
     }
 
-    // Execute the submitted plan. Releases all workers, polls completion,
-    // collects results. Returns the worst per-motor status — or OK if every
-    // move completed successfully.
+    // One submitting thread. Only abort() may run concurrently with run().
+    // Workers acknowledge a generation only after dropping all queue references.
     MotorStatusEx run() noexcept {
-        // Compute expected_duration_ms for moves that don't have it set,
-        // using a sane default of 45 ms / 90 deg (overridable per move).
-        // Library users with a MotorProfile should pass it in explicitly.
-        for (auto& sp : pool_) {
-            if (sp->expected_duration_ms <= 0) {
-                const double abs_deg = sp->angle_deg < 0 ? -sp->angle_deg : sp->angle_deg;
-                sp->expected_duration_ms = (abs_deg / 90.0) * 45.0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (running_) return MotorStatusEx::InvalidArg;
+        if (begin_ == pool_.size()) return MotorStatusEx::OK;
+        MotorStatusEx outcome = MotorStatusEx::OK;
+        if (cancelled_ || !valid_plan()) {
+            outcome = cancelled_ ? MotorStatusEx::Cancelled : MotorStatusEx::InvalidArg;
+            for (auto i = begin_; i < pool_.size(); ++i) fail(pool_[i].get(), outcome);
+        } else {
+            running_ = true;
+            remaining_ = workers_.size();
+            ++generation_;
+            changed_.notify_all();
+            changed_.wait(lock, [this]{ return remaining_ == 0; });
+            for (auto i = begin_; i < pool_.size(); ++i) {
+                const auto r = pool_[i]->result;
+                if (r == MotorStatusEx::OK) continue;
+                if (outcome == MotorStatusEx::OK || outcome == MotorStatusEx::LimitWarned
+                    || outcome == MotorStatusEx::DependencyFailed) outcome = r;
+            }
+            if (cancelled_) {
+                stop_buses();
+                outcome = MotorStatusEx::Cancelled;
             }
         }
-
-        // Release all workers simultaneously (atomic flag spin-wait).
-        release_.store(true, std::memory_order_release);
-
-        // Block until every move is in a terminal state.
-        // Spin-wait at 100 μs polling — moves are 40+ ms so this is fine.
-        while (true) {
-            bool all_done = true;
-            for (auto& sp : pool_) {
-                const auto st = sp->status.load(std::memory_order_acquire);
-                if (st != MoveStatus::Completed && st != MoveStatus::Failed) {
-                    all_done = false;
-                    break;
-                }
-            }
-            if (all_done) break;
-            sleep_us(100);
-        }
-
-        // Reset for next run()
-        release_.store(false, std::memory_order_release);
-
-        // Aggregate result
-        MotorStatusEx worst = MotorStatusEx::OK;
-        for (auto& sp : pool_) {
-            if (sp->status.load(std::memory_order_acquire) == MoveStatus::Failed) {
-                worst = MotorStatusEx::TransportError;  // generic — caller can inspect per move
-            }
-        }
-
-        // Clear the queues for the next run (but keep workers alive).
-        // The pool itself is kept so handles remain valid for inspection.
-        for (auto& q : per_motor_queues_) q.clear();
-        for (auto& last : per_motor_last_state_) last = nullptr;
-
-        return worst;
+        clear_queues();
+        running_ = false;
+        changed_.notify_all();
+        return outcome;
     }
 
-    // Clear the move pool (call between independent plans to release
-    // memory). After calling, all previously-issued MoveHandles are
-    // invalidated.
+    // Invalidates all handles. Only call between runs.
     void reset() noexcept {
         pool_.clear();
-        for (auto& q : per_motor_queues_) q.clear();
-        for (auto& last : per_motor_last_state_) last = nullptr;
+        clear_queues();
     }
 
-    // Send EMERGENCY_STOP to every registered motor and mark all in-flight
-    // moves as failed. Caller is responsible for re-arming.
+    // Revoke pending dispatches. A command admitted before cancellation may
+    // already be in flight. Wait for bus ownership before attempting F7.
     void abort() noexcept {
-        for (auto* m : motors_) m->raw().emergency_stop();
-        for (auto& sp : pool_) {
-            auto st = sp->status.load(std::memory_order_acquire);
-            if (st != MoveStatus::Completed && st != MoveStatus::Failed) {
-                sp->status.store(MoveStatus::Failed, std::memory_order_release);
-            }
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!running_) {
+            cancelled_ = begin_ != pool_.size();
+            stop_buses();
+            return;
         }
+        const auto active = generation_;
+        cancelled_ = true;
+        changed_.notify_all();
+        changed_.wait(lock, [&]{ return !running_ || active != generation_; });
     }
+
+    // Inspect after abort returns. An ACK alone cannot prove physical rest.
+    bool stop_acknowledged() const noexcept { return stopped_; }
 
     std::size_t motor_count() const noexcept { return motors_.size(); }
 
@@ -466,68 +474,84 @@ private:
         while (::nanosleep(&ts, &ts) != 0) {}
     }
 
-    // Worker loop: dedicated thread per motor.
-    //
-    // Picks moves from per_motor_queues_[idx] FIFO. For each move:
-    //   1. Spin-wait until trigger satisfied.
-    //   2. Read e0 (current encoder), compute target.
-    //   3. Dispatch (move_relative_axis) and record t_start.
-    //   4. Poll encoder, publish progress, until within tolerance.
-    //   5. Mark Completed (or Failed on transport error).
-    void worker_loop(std::size_t idx) noexcept {
-        // Wait until first run() is called.
-        while (!release_.load(std::memory_order_acquire) &&
-               !shutdown_.load(std::memory_order_acquire)) {
-            sleep_us(50);
+    void clear_queues() noexcept {
+        for (auto& q : per_motor_queues_) q.clear();
+        for (auto& last : per_motor_last_state_) last = nullptr;
+        plan_.reset();
+        begin_ = pool_.size();
+        cancelled_ = false;
+    }
+
+    void stop_buses() noexcept {
+        stopped_ = true;
+        for (auto* motor : motors_) {
+            auto r = motor->raw().emergency_stop();
+            if (!r.ok() || !r.value) stopped_ = false;
         }
+    }
 
-        while (!shutdown_.load(std::memory_order_acquire)) {
-            // Status-based scan: process any move with status == Pending.
-            // This is robust against queue clear+repopulate races between
-            // run() calls (e.g. when a previous run's inter-move rest is
-            // still in flight while the next run() repopulates the queue).
-            // Index-based iteration with a persistent local counter is NOT
-            // robust against that race — see git history.
-            //
-            // While release_ is true and we're not shutting down, keep
-            // scanning the queue for Pending work.
-            while (release_.load(std::memory_order_acquire) &&
-                   !shutdown_.load(std::memory_order_acquire)) {
-                MoveState* next_move = nullptr;
-                auto& q = per_motor_queues_[idx];
-                for (auto* m : q) {
-                    if (m->status.load(std::memory_order_acquire)
-                        == MoveStatus::Pending) {
-                        next_move = m;
-                        break;
-                    }
-                }
-                if (next_move == nullptr) {
-                    // Nothing to do for this motor in the current plan.
-                    // Yield briefly, then re-check (cheap atomic load).
-                    sleep_us(100);
-                    continue;
-                }
-                process_move(next_move);
-                // Inter-move rest on this motor's bus. The firmware can
-                // emit a "complete" ack up to ~30 ms after the encoder
-                // reaches its target window (FTDI latency_timer + buffer);
-                // the previous move's post-completion drain may have ended
-                // before that. A short sleep gives the late ack time to
-                // land before the next move's dispatch on the same motor.
-                //
-                // Read from the MoveState we just processed so callers can
-                // tune per-move (typically populated from a MotorProfile
-                // — see SchedulerConfig planning notes).
-                const int rest_us = next_move->inter_move_rest_us;
-                if (rest_us > 0) sleep_us(static_cast<std::uint64_t>(rest_us));
+    bool valid_plan() noexcept {
+        for (auto i = begin_; i < pool_.size(); ++i) {
+            auto& m = *pool_[i];
+            const double v = m.trigger_val;
+            if (!std::isfinite(m.angle_deg) || m.tol_counts < 0 ||
+                m.consecutive_in_window < 1 || m.inter_move_rest_us < 0 ||
+                m.predispatch_drain_ms < 0 || m.settle_drain_ms < 0 ||
+                !std::isfinite(v) || v < 0 || v > 1e12 ||
+                (m.trigger_kind != TriggerKind::None && !m.trigger_ref) ||
+                (m.trigger_kind == TriggerKind::AtProgress && v > 1)) return false;
+            if (m.expected_duration_ms == 0)
+                m.expected_duration_ms = std::abs(m.angle_deg) / 90.0 * 45.0;
+            if (!std::isfinite(m.expected_duration_ms) ||
+                m.expected_duration_ms < 0 || m.expected_duration_ms > 1e12) return false;
+        }
+        // Depth-first search over both incoming edges, without recursion.
+        for (auto i = begin_; i < pool_.size(); ++i) {
+            stack_.clear();
+            stack_.push_back(pool_[i].get());
+            while (!stack_.empty()) {
+                auto* m = stack_.back();
+                if (m->visit == 2) { stack_.pop_back(); continue; }
+                m->visit = 1;
+                auto* dep = m->previous;
+                if (!dep || dep->visit == 2) dep = m->trigger_ref;
+                if (!dep || dep->visit == 2) {
+                    m->visit = 2;
+                    stack_.pop_back();
+                } else if (dep->visit == 1) {
+                    return false;
+                } else stack_.push_back(dep);
             }
+        }
+        return true;
+    }
 
-            // Between runs: wait until the next release_=true edge.
-            while (!release_.load(std::memory_order_acquire) &&
-                   !shutdown_.load(std::memory_order_acquire)) {
-                sleep_us(50);
+    static void fail(MoveState* s, MotorStatusEx error) noexcept {
+        s->result = error;
+        s->status.store(MoveStatus::Failed, std::memory_order_release);
+    }
+
+    void worker_loop(std::size_t idx, std::uint64_t seen) noexcept {
+        std::uint64_t ready_at = 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            changed_.wait(lock, [&]{ return shutdown_ || generation_ != seen; });
+            if (shutdown_) return;
+            seen = generation_;
+            lock.unlock();
+            for (auto* move : per_motor_queues_[idx]) {
+                const auto now = now_us();
+                if (now < ready_at) {
+                    lock.lock();
+                    changed_.wait_for(lock, std::chrono::microseconds(ready_at - now),
+                                      [this]{ return cancelled_.load(); });
+                    lock.unlock();
+                }
+                process_move(move);
+                ready_at = now_us() + static_cast<std::uint64_t>(move->inter_move_rest_us);
             }
+            lock.lock();
+            if (--remaining_ == 0) changed_.notify_all();
         }
     }
 
@@ -536,7 +560,10 @@ private:
         s->status.store(MoveStatus::WaitingDeps, std::memory_order_release);
 
         // 1. Resolve trigger
-        wait_for_trigger(s);
+        if (!wait_for_trigger(s)) {
+            fail(s, cancelled_ ? MotorStatusEx::Cancelled : MotorStatusEx::DependencyFailed);
+            return;
+        }
 
         s->status.store(MoveStatus::Dispatching, std::memory_order_release);
 
@@ -553,7 +580,7 @@ private:
         auto e_start = raw.read_encoder_addition();
         s->t_e0_read_us.store(now_us(), std::memory_order_release);
         if (!e_start.ok()) {
-            s->status.store(MoveStatus::Failed, std::memory_order_release);
+            fail(s, MotorStatusEx::TransportError);
             return;
         }
         const std::int32_t delta = s->motor->angle_to_counts(s->angle_deg);
@@ -565,13 +592,21 @@ private:
         // outside of SET_ZERO_POINT operations; MOVE_REL is self-consistent
         // because the firmware moves by the requested delta from wherever
         // it currently believes it is.
-        const std::uint64_t t0 = now_us();
-        s->t_start_us.store(t0, std::memory_order_release);
+        std::uint64_t t0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cancelled_ || dependency_failed(s)) {
+                fail(s, cancelled_ ? MotorStatusEx::Cancelled : MotorStatusEx::DependencyFailed);
+                return;
+            }
+            t0 = now_us();
+            s->t_start_us.store(t0, std::memory_order_release);
+        }
         auto disp = raw.move_relative_axis(delta,
                                             s->params.rpm,
                                             s->params.acc);
         if (!disp.ok() || !disp.value) {
-            s->status.store(MoveStatus::Failed, std::memory_order_release);
+            fail(s, disp.ok() ? MotorStatusEx::NotEnabled : MotorStatusEx::TransportError);
             return;
         }
 
@@ -589,10 +624,12 @@ private:
         int consec_errors = 0;
         constexpr int MAX_CONSEC_ERRORS = 2;
         while (now_us() < deadline) {
+            if (cancelled_) { fail(s, MotorStatusEx::Cancelled); return; }
             auto e = raw.read_encoder_addition();
             if (!e.ok()) {
+                in_window = 0;
                 if (++consec_errors > MAX_CONSEC_ERRORS) {
-                    s->status.store(MoveStatus::Failed, std::memory_order_release);
+                    fail(s, MotorStatusEx::TransportError);
                     return;
                 }
                 // Backoff to let the bus drain any stray bytes before retry.
@@ -631,65 +668,42 @@ private:
                 in_window = 0;
             }
         }
-        // Timeout
-        s->status.store(MoveStatus::Failed, std::memory_order_release);
+        fail(s, MotorStatusEx::Timeout);
     }
 
-    void wait_for_trigger(MoveState* s) noexcept {
-        if (s->trigger_kind == TriggerKind::None || s->trigger_ref == nullptr) return;
+    static bool dependency_failed(const MoveState* s) noexcept {
+        return (s->previous && s->previous->status.load() == MoveStatus::Failed)
+            || (s->trigger_ref && s->trigger_ref->status.load() == MoveStatus::Failed);
+    }
 
-        switch (s->trigger_kind) {
-            case TriggerKind::AfterCompleted: {
-                while (s->trigger_ref->status.load(std::memory_order_acquire)
-                       != MoveStatus::Completed) {
-                    if (s->trigger_ref->status.load(std::memory_order_acquire)
-                        == MoveStatus::Failed) return;  // propagate failure
-                }
-                return;
+    bool wait_for_trigger(const MoveState* s) const noexcept {
+        const auto* ref = s->trigger_ref;
+        while (!cancelled_ && !dependency_failed(s)) {
+            if (!ref) return true;
+            const auto st = ref->status.load(std::memory_order_acquire);
+            if (st == MoveStatus::Failed) return false;
+            // Publish start-based triggers only after the start ACK.
+            if (st != MoveStatus::Completed && st != MoveStatus::Polling) {
+                std::this_thread::yield();
+                continue;
             }
-            case TriggerKind::AtProgress: {
-                while (s->trigger_ref->progress.load(std::memory_order_acquire)
-                       < s->trigger_val) {
-                    const auto st = s->trigger_ref->status.load(std::memory_order_acquire);
-                    if (st == MoveStatus::Failed) return;
-                    if (st == MoveStatus::Completed) return;  // already past threshold
+            if (s->trigger_kind == TriggerKind::AfterCompleted) {
+                if (st == MoveStatus::Completed) return true;
+            } else if (s->trigger_kind == TriggerKind::AtProgress) {
+                if (ref->progress.load() >= s->trigger_val) return true;
+            } else {
+                double offset = s->trigger_val;
+                if (s->trigger_kind == TriggerKind::AtTimeBeforeEnd) {
+                    if (st == MoveStatus::Completed) return true;
+                    offset = ref->expected_duration_ms - offset;
+                    if (offset <= 0) return true;
                 }
-                return;
+                if (now_us() - ref->t_start_us.load() >=
+                    static_cast<std::uint64_t>(offset * 1000.0)) return true;
             }
-            case TriggerKind::AtTimeAfterStart: {
-                // Wait until the trigger ref has started, then until offset elapsed.
-                while (s->trigger_ref->t_start_us.load(std::memory_order_acquire) == 0) {
-                    const auto st = s->trigger_ref->status.load(std::memory_order_acquire);
-                    if (st == MoveStatus::Failed) return;
-                }
-                const std::uint64_t target = s->trigger_ref->t_start_us.load(
-                    std::memory_order_acquire) + static_cast<std::uint64_t>(s->trigger_val * 1000.0);
-                while (now_us() < target) {
-                    const auto st = s->trigger_ref->status.load(std::memory_order_acquire);
-                    if (st == MoveStatus::Failed) return;
-                }
-                return;
-            }
-            case TriggerKind::AtTimeBeforeEnd: {
-                while (s->trigger_ref->t_start_us.load(std::memory_order_acquire) == 0) {
-                    const auto st = s->trigger_ref->status.load(std::memory_order_acquire);
-                    if (st == MoveStatus::Failed) return;
-                }
-                const double total_ms = s->trigger_ref->expected_duration_ms;
-                const std::uint64_t target = s->trigger_ref->t_start_us.load(
-                    std::memory_order_acquire) + static_cast<std::uint64_t>(
-                    (total_ms - s->trigger_val) * 1000.0);
-                while (now_us() < target) {
-                    const auto st = s->trigger_ref->status.load(std::memory_order_acquire);
-                    if (st == MoveStatus::Failed) return;
-                    if (st == MoveStatus::Completed) return;  // already done
-                }
-                return;
-            }
-            case TriggerKind::None:
-            default:
-                return;
+            std::this_thread::yield();
         }
+        return false;
     }
 
     // Members
@@ -699,8 +713,14 @@ private:
     std::vector<MoveState*>                   per_motor_last_state_;
     std::vector<MotorProfile>                 per_motor_profile_;
     std::vector<std::thread>                  workers_;
-    std::atomic<bool>                         release_{false};
-    std::atomic<bool>                         shutdown_{false};
+    std::vector<MoveState*> stack_;
+    std::shared_ptr<int> plan_;
+    std::size_t begin_ = 0, remaining_ = 0;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::uint64_t generation_ = 0;
+    std::atomic<bool> cancelled_{false};
+    bool running_ = false, shutdown_ = false, stopped_ = false;
 };
 
 }  // namespace mks_servo

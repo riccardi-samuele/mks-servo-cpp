@@ -82,6 +82,10 @@ static const char* status_text(MotorStatusEx s) {
         case MotorStatusEx::LimitWarned:    return "LimitWarned";
         case MotorStatusEx::Timeout:        return "Timeout";
         case MotorStatusEx::NotEnabled:     return "NotEnabled";
+        case MotorStatusEx::InvalidArg: return "InvalidArg";
+        case MotorStatusEx::DependencyFailed: return "DependencyFailed";
+        case MotorStatusEx::Cancelled: return "Cancelled";
+        case MotorStatusEx::OriginUnknown: return "OriginUnknown";
     }
     return "?";
 }

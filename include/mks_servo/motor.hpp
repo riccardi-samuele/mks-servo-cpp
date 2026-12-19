@@ -76,7 +76,11 @@ enum class MotorStatusEx : std::uint8_t {
     LimitExceeded   = 3,  // rejected by Reject policy
     LimitWarned     = 4,  // proceeded despite Warn policy
     Timeout         = 5,  // wait_until_idle gave up
-    NotEnabled      = 6,  // the driver was never enabled
+    NotEnabled      = 6,  // command explicitly refused
+    InvalidArg      = 7,
+    DependencyFailed = 8,
+    Cancelled       = 9,
+    OriginUnknown   = 10,
 };
 
 template <typename T>
