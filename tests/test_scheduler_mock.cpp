@@ -438,3 +438,26 @@ TEST_CASE("Scheduler abort cancels timed dependents and waits for stop ACKs") {
     CHECK(s.run() == MotorStatusEx::OK);
     CHECK(b.target.load() == 4096);
 }
+
+TEST_CASE("Scheduler applies limits to the endpoint and sends a pure relative delta") {
+    MockRig rig;
+    rig.target = -3000;
+    rig.motor->set_origin_offset_counts(-3000);
+    Scheduler scheduler;
+    scheduler.add(*rig.motor);
+    scheduler.move(*rig.motor, 90, {});
+    REQUIRE(scheduler.run() == MotorStatusEx::OK);
+    CHECK(rig.target.load() == 1096);
+    rig.motor->set_position_limits(-90, 135);
+    scheduler.move(*rig.motor, 90, {});
+    CHECK(scheduler.run() == MotorStatusEx::LimitExceeded);
+    CHECK(rig.target.load() == 1096);
+    rig.motor->set_position_limits(-90, 135, mks_servo::OnViolation::Clamp);
+    scheduler.move(*rig.motor, 90, {});
+    CHECK(scheduler.run() == MotorStatusEx::OK);
+    CHECK(rig.target.load() == 3144);
+    rig.motor->set_speed_limit_rpm(100, mks_servo::OnViolation::Reject);
+    scheduler.move(*rig.motor, -90, {});
+    CHECK(scheduler.run() == MotorStatusEx::LimitExceeded);
+    CHECK(rig.target.load() == 3144);
+}

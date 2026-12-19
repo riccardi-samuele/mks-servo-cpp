@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
         }
         const double cur_angle = cur_r.value;
         const double target_angle = cur_angle + 90.0 * direction;
-        const std::int32_t target_counts = m.angle_to_counts(target_angle);
+        const auto target_counts = m.encoder_target_for(target_angle);
 
         // Drive write+wait directly so we can pass a custom poll_interval.
         const std::uint64_t t0 = now_us();

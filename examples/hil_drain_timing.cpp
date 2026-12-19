@@ -86,6 +86,9 @@ int main(int argc, char** argv) {
 
     for (int i = 0; i < N; ++i) {
         const int dir = directions[i % 2];
+        const auto start = raw.read_encoder_addition();
+        if (!start.ok()) return 3;
+        const auto target_counts = start.value + QTR * dir;
         // Dispatch (with ack inline — the started ack gets consumed)
         const auto dis = raw.move_relative_axis(QTR * dir, mp.rpm, mp.acc);
         if (!dis.ok() || !dis.value) {
@@ -95,8 +98,6 @@ int main(int argc, char** argv) {
 
         // Tight encoder polling: read until current_value within
         // tolerance of "delta hit" relative to baseline.
-        const std::int32_t target_counts = m.angle_to_counts(m.read().value + 90.0 * dir);
-        // Simpler: poll until speed ~= 0 OR encoder near target.
         // We use raw encoder via raw_driver to avoid Motor's drain logic
         // (which we want to bypass for this experiment).
         bool reached = false;

@@ -356,3 +356,42 @@ TEST_CASE("MotorGroup::wait_all_settled surfaces transport errors") {
     CHECK(s == MotorStatusEx::TransportError);
     CHECK(per[0] == MotorStatusEx::TransportError);
 }
+
+TEST_CASE("A rejected group target prevents partial dispatch") {
+    Rig rig;
+    MotorGroup group;
+    group.add(*rig.motors[0]);
+    group.add(*rig.motors[1]);
+    group[1].set_position_limits(-45, 45);
+    MoveSpec specs[]{{90, {}}, {90, {}}};
+    MotorStatusEx per[2]{};
+    CHECK(group.dispatch_all(specs, per) == MotorStatusEx::LimitExceeded);
+    CHECK(per[0] == MotorStatusEx::Cancelled);
+    CHECK(per[1] == MotorStatusEx::LimitExceeded);
+    CHECK(read_n(rig.peer_fds[0], 1, 0).empty());
+}
+
+TEST_CASE("Group waits for effective target and retains warnings") {
+    for (bool warn : {false, true}) {
+        Rig rig;
+        MotorGroup group;
+        group.add(*rig.motors[0]);
+        group[0].set_position_limits(-45, 45, warn ? mks_servo::OnViolation::Warn
+                                                   : mks_servo::OnViolation::Clamp);
+        MoveSpec specs[]{{90, {}}};
+        MotorStatusEx per[1]{};
+        std::thread peer([&]{
+            auto fd = rig.peer_fds[0];
+            (void)read_n(fd, 11);
+            const std::uint8_t ack[]{0xfb,1,0xf5,1,0xf2};
+            mock_write(fd, ack, 5);
+            auto resp = make_encoder_response(warn ? 4096 : 2048);
+            (void)read_n(fd, 4);
+            mock_write(fd, resp.data(), resp.size());
+        });
+        auto status = group.move_all(specs, 0, 200000, 1, 0, per);
+        peer.join();
+        CHECK(status == (warn ? MotorStatusEx::LimitWarned : MotorStatusEx::OK));
+        CHECK(per[0] == status);
+    }
+}

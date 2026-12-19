@@ -109,7 +109,7 @@ static ScenarioResult run_scenario(Motor&       m,
         return r;
     }
 
-    const std::int32_t target_counts = m.angle_to_counts(final_deg);
+    const auto target_counts = m.encoder_target_for(final_deg);
     const std::int32_t tolerance     = 32;
 
     // Capture samples throughout the motion.
@@ -125,13 +125,8 @@ static ScenarioResult run_scenario(Motor&       m,
     const std::uint64_t t0 = now_us();
 
     // Dispatch first move.
-    Transport::Status s;
-    if (chained_intermediate_deg != 0.0) {
-        const std::int32_t mid_counts = m.angle_to_counts(chained_intermediate_deg);
-        s = raw.dispatch_move_absolute_axis(mid_counts, mp.rpm, mp.acc);
-    } else {
-        s = raw.dispatch_move_absolute_axis(target_counts, mp.rpm, mp.acc);
-    }
+    const auto s = m.dispatch_write(chained_intermediate_deg != 0.0
+                                      ? chained_intermediate_deg : final_deg, mp);
     if (s != Transport::Status::OK) {
         std::fprintf(stderr, "dispatch failed\n");
         return r;
@@ -149,8 +144,7 @@ static ScenarioResult run_scenario(Motor&       m,
 
         // Mid-motion retarget?
         if (!dispatched_final && (now - t0) >= chain_after_us) {
-            const auto s2 = raw.dispatch_move_absolute_axis(target_counts,
-                                                            mp.rpm, mp.acc);
+            const auto s2 = m.dispatch_write(final_deg, mp);
             if (s2 != Transport::Status::OK) {
                 std::fprintf(stderr, "retarget dispatch failed\n");
                 return r;

@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
         }
 
         const double target = cur.value + 90.0 * direction;
-        const std::int32_t target_counts = m.angle_to_counts(target);
+        const auto target_counts = m.encoder_target_for(target);
 
         const std::uint64_t t0 = now_us();
         const auto d = m.write(target, mp, /*blocking=*/false);

@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "mks_servo/motor.hpp"
@@ -45,12 +46,12 @@ public:
     MotorGroup() = default;
 
     // Register a motor. The motor must outlive the group.
-    void add(Motor& m) { motors_.push_back(&m); }
+    void add(Motor& m) { slots_.push_back(Slot{&m}); }
 
-    std::size_t size() const noexcept { return motors_.size(); }
+    std::size_t size() const noexcept { return slots_.size(); }
 
-    Motor&       operator[](std::size_t i)       noexcept { return *motors_[i]; }
-    const Motor& operator[](std::size_t i) const noexcept { return *motors_[i]; }
+    Motor&       operator[](std::size_t i)       noexcept { return *slots_[i].motor; }
+    const Motor& operator[](std::size_t i) const noexcept { return *slots_[i].motor; }
 
     // ─── enable / disable ────────────────────────────────────────
     //
@@ -62,8 +63,8 @@ public:
     Result<bool> enable_all(bool on, Result<bool>* out_per_motor = nullptr) noexcept {
         Result<bool> worst;
         worst.value = true;
-        for (std::size_t i = 0; i < motors_.size(); ++i) {
-            const auto r = motors_[i]->enable(on);
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            const auto r = slots_[i].motor->enable(on);
             if (out_per_motor) out_per_motor[i] = r;
             if (!r.ok()) {
                 worst = r;
@@ -109,177 +110,117 @@ public:
     // wait_all_settled would then time out polling a motor that never
     // received its command.
     //
-    // Return value is the worst non-OK status seen across motors, or OK
-    // (resp. LimitWarned) when every motor accepted the dispatch.
-    // LimitWarned is treated as a success for the aggregate but still
-    // surfaces per-motor for the caller. The loop always runs to
-    // completion — a failure on motor[i] does not stop motor[i+1] from
-    // being dispatched (best-effort, mirrors enable_all's policy).
+    // Check the whole batch before dispatch. A rejected preflight cancels
+    // all valid siblings. Once transmission begins, try every motor and
+    // preserve individual ACK outcomes even if another motor fails.
     MotorStatusEx dispatch_all(const MoveSpec* specs,
-                               MotorStatusEx*  out_per_motor = nullptr) noexcept {
-        MotorStatusEx worst = MotorStatusEx::OK;
-        for (std::size_t i = 0; i < motors_.size(); ++i) {
-            // Use the ack-reading Motor::write with blocking=false: it
-            // does policy checks AND consumes the start ack, but doesn't
-            // poll the encoder.
-            const auto r = motors_[i]->write(specs[i].angle_deg,
-                                             specs[i].params,
-                                             /*blocking=*/false);
-            if (out_per_motor) out_per_motor[i] = r.status;
-            if (worst == MotorStatusEx::OK
-                && r.status != MotorStatusEx::OK
-                && r.status != MotorStatusEx::LimitWarned) {
-                worst = r.status;
-            }
+                               MotorStatusEx* out_per_motor = nullptr) noexcept {
+        if (size() && !specs) return MotorStatusEx::InvalidArg;
+        auto status = MotorStatusEx::OK;
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto& slot = slots_[i];
+            const auto plan = slot.motor->prepare_absolute(specs[i].angle_deg, specs[i].params);
+            slot.move = plan.value;
+            slot.status = plan.status;
+            if (out_per_motor)
+                out_per_motor[i] = plan.ok() ? MotorStatusEx::Cancelled : plan.status;
+            if (!plan.ok() && status == MotorStatusEx::OK) status = plan.status;
         }
-        return worst;
+        if (status != MotorStatusEx::OK) return status;
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto& slot = slots_[i];
+            const auto sent = slot.motor->send_prepared(slot.move);
+            if (!sent.ok()) slot.status = sent.status;
+            if (out_per_motor) out_per_motor[i] = slot.status;
+            if (status == MotorStatusEx::OK ||
+                (status == MotorStatusEx::LimitWarned && !sent.ok())) status = slot.status;
+        }
+        return status;
     }
 
-    // ─── wait_all_settled ───────────────────────────────────────
-    //
-    // Block until every motor's encoder is within tolerance_counts of its
-    // target, for consecutive_in_window consecutive reads, or until
-    // timeout_us elapses. target_counts must point to size() entries.
-    //
-    // Polls motors in round-robin order. Once a motor is settled it is
-    // dropped from the polling rotation, so finishing motors don't slow
-    // down the still-moving ones.
-    //
-    // Returns OK iff every motor settled. On any per-motor failure
-    // (transport error, parse error, timeout) returns that status and
-    // populates out_per_motor[i] for the failed index.
-    MotorStatusEx wait_all_settled(const std::int32_t* target_counts,
-                                   std::int32_t        tolerance_counts,
-                                   std::uint64_t       timeout_us,
-                                   int                 consecutive_in_window = 2,
-                                   std::uint64_t       poll_interval_us = 50'000,
-                                   MotorStatusEx*      out_per_motor = nullptr) noexcept {
-        const std::uint64_t deadline = monotonic_us() + timeout_us;
-        const std::size_t   n        = motors_.size();
-
-        // Per-motor state.
-        // Stack arrays would be nicer but we don't know n at compile time
-        // and the size is small; vector with reserve avoids per-call alloc
-        // if the user reuses the group. We do allocate once here on the
-        // hot path, which is acceptable for v1.
-        std::vector<int>  in_window(n, 0);
-        std::vector<bool> done(n, false);
-        std::size_t       remaining = n;
-        if (out_per_motor) {
-            for (std::size_t i = 0; i < n; ++i) out_per_motor[i] = MotorStatusEx::OK;
+    // Encoder-frame targets. Accept both legacy int32 arrays and full
+    // int64 readings. The group owns its polling scratch space.
+    template<class Count = std::int32_t>
+    MotorStatusEx wait_all_settled(const Count* target_counts,
+                                   std::int32_t tolerance_counts,
+                                   std::uint64_t timeout_us,
+                                   int consecutive_in_window = 2,
+                                   std::uint64_t poll_interval_us = 50'000,
+                                   MotorStatusEx* out_per_motor = nullptr) noexcept {
+        static_assert(std::is_same_v<Count, std::int32_t> || std::is_same_v<Count, std::int64_t>);
+        if ((size() && !target_counts) || tolerance_counts < 0 || consecutive_in_window <= 0)
+            return MotorStatusEx::InvalidArg;
+        for (std::size_t i = 0; i < size(); ++i) {
+            if (!Motor::valid_encoder(target_counts[i])) return MotorStatusEx::InvalidArg;
+            slots_[i].move.encoder_target = target_counts[i];
+            slots_[i].status = MotorStatusEx::OK;
         }
-
-        while (remaining > 0) {
-            for (std::size_t i = 0; i < n; ++i) {
-                if (done[i]) continue;
-                const auto r = motors_[i]->raw().read_encoder_addition();
-                if (!r.ok()) {
-                    const auto bad = (r.t_status != Transport::Status::OK)
-                        ? MotorStatusEx::TransportError
-                        : MotorStatusEx::ParseError;
-                    if (out_per_motor) out_per_motor[i] = bad;
-                    return bad;
-                }
-                const std::int64_t diff  = r.value - target_counts[i];
-                const std::int64_t adiff = diff < 0 ? -diff : diff;
-                if (adiff <= tolerance_counts) {
-                    if (++in_window[i] >= consecutive_in_window) {
-                        done[i] = true;
-                        if (out_per_motor) out_per_motor[i] = MotorStatusEx::OK;
-                        --remaining;
-                    }
-                } else {
-                    in_window[i] = 0;
-                }
-            }
-            if (remaining == 0) break;
-            if (monotonic_us() >= deadline) {
-                if (out_per_motor) {
-                    for (std::size_t i = 0; i < n; ++i) {
-                        if (!done[i]) out_per_motor[i] = MotorStatusEx::Timeout;
-                    }
-                }
-                return MotorStatusEx::Timeout;
-            }
-            if (poll_interval_us > 0) sleep_us(poll_interval_us);
-        }
-        // Per-motor settle drain: the encoder reaches its target window a
-        // few ms BEFORE the firmware emits its "complete" ack. Without
-        // this step the next call into dispatch_all races against those
-        // pending ack frames and intermittently sees ReadFailed.
-        // Same trick Motor::write blocking-mode uses.
-        for (std::size_t i = 0; i < n; ++i) {
-            motors_[i]->raw().transport_drain_settle(20);
-        }
-        return MotorStatusEx::OK;
+        return wait_impl(tolerance_counts, timeout_us, consecutive_in_window,
+                         poll_interval_us, out_per_motor);
     }
 
-    // ─── move_all: dispatch + wait, the common case ─────────────
-    //
-    // Computes per-motor target counts from each MoveSpec.angle_deg using
-    // that motor's own Mechanical config (gear_ratio + origin_offset), so
-    // motors with different mechanical setups in the same group work
-    // transparently.
-    //
-    // Failure semantics: if dispatch_all surfaces ANY non-OK status (a
-    // motor's firmware refused the MOVE, transport timed out, soft-limit
-    // rejected, …) move_all returns immediately with that status — it
-    // does NOT call wait_all_settled. This is fail-fast: knowing the
-    // group is broken in ~ms beats waiting the full timeout for a motor
-    // that never received its command. CAVEAT: the motors that DID
-    // dispatch successfully are still physically executing their moves
-    // when move_all returns; the caller owns the recovery (e.g. issue
-    // emergency_stop on every motor, or wait_all_settled separately on
-    // the subset that dispatched OK).
+    // A runtime error during dispatch leaves accepted moves in flight.
+    // The caller owns recovery. Wait only when all starts are confirmed.
     MotorStatusEx move_all(const MoveSpec* specs,
-                           std::int32_t   tolerance_counts = 32,
-                           std::uint64_t  timeout_us = 5'000'000,
-                           int            consecutive_in_window = 2,
-                           std::uint64_t  poll_interval_us = 50'000,
+                           std::int32_t tolerance_counts = 32,
+                           std::uint64_t timeout_us = 5'000'000,
+                           int consecutive_in_window = 2,
+                           std::uint64_t poll_interval_us = 50'000,
                            MotorStatusEx* out_per_motor = nullptr) noexcept {
-        const std::size_t n = motors_.size();
-        std::vector<std::int32_t> targets(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            // wait_all_settled compares against encoder_addition (encoder
-            // frame), so the target must include the per-motor origin
-            // offset captured by set_origin. The MOVE_ABS_AXIS dispatched
-            // by dispatch_all uses firmware_target_for internally via
-            // Motor::write, which strips the offset for the firmware frame.
-            targets[i] = motors_[i]->encoder_target_for(specs[i].angle_deg);
-        }
-        // Pass out_per_motor through so dispatch_all populates per-motor
-        // status accurately. If dispatch fails on any motor, keep what
-        // dispatch_all wrote — don't clobber with a uniform error status,
-        // since some motors may have dispatched OK and that fidelity
-        // matters to the caller.
+        if (tolerance_counts < 0 || consecutive_in_window <= 0 || !timeout_us)
+            return MotorStatusEx::InvalidArg;
         const auto ds = dispatch_all(specs, out_per_motor);
-        if (ds != MotorStatusEx::OK && ds != MotorStatusEx::LimitWarned) {
-            return ds;
-        }
-        return wait_all_settled(targets.data(),
-                                tolerance_counts,
-                                timeout_us,
-                                consecutive_in_window,
-                                poll_interval_us,
-                                out_per_motor);
+        if (ds != MotorStatusEx::OK && ds != MotorStatusEx::LimitWarned) return ds;
+        const auto ws = wait_impl(tolerance_counts, timeout_us, consecutive_in_window,
+                                  poll_interval_us, out_per_motor);
+        return ws == MotorStatusEx::OK ? ds : ws;
     }
 
 private:
-    static std::uint64_t monotonic_us() noexcept {
-        struct timespec ts;
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000ull
-             + static_cast<std::uint64_t>(ts.tv_nsec) / 1000ull;
-    }
+    struct Slot {
+        Motor* motor;
+        Motor::PreparedMove move{};
+        MotorStatusEx status = MotorStatusEx::OK;
+        int in_window = 0;
+    };
+    std::vector<Slot> slots_;
 
-    static void sleep_us(std::uint64_t us) noexcept {
-        struct timespec ts;
-        ts.tv_sec  = static_cast<time_t>(us / 1'000'000ull);
-        ts.tv_nsec = static_cast<long>((us % 1'000'000ull) * 1000ull);
-        while (::nanosleep(&ts, &ts) != 0) {}
+    MotorStatusEx wait_impl(std::int32_t tolerance, std::uint64_t timeout_us, int needed,
+                            std::uint64_t interval, MotorStatusEx* out) noexcept {
+        const auto deadline = detail::deadline_after(timeout_us);
+        auto remaining = size();
+        for (auto& slot : slots_) slot.in_window = 0;
+        auto failure = MotorStatusEx::OK;
+        while (remaining > 0) {
+            for (auto& slot : slots_) {
+                if (slot.in_window == needed) continue;
+                const auto budget = detail::remaining_us(deadline);
+                if (!budget) { failure = MotorStatusEx::Timeout; break; }
+                const auto r = slot.motor->raw().read_encoder_addition(budget);
+                if (!detail::remaining_us(deadline)) { failure = MotorStatusEx::Timeout; break; }
+                if (!r.ok()) {
+                    failure = slot.status = Motor::io_error(r);
+                    break;
+                }
+                const auto diff = r.value - slot.move.encoder_target;
+                if (std::abs(diff) > tolerance) slot.in_window = 0;
+                else if (++slot.in_window == needed) --remaining;
+            }
+            if (failure != MotorStatusEx::OK || !remaining) break;
+            if (interval) Motor::sleep_us(std::min(interval, detail::remaining_us(deadline)));
+        }
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto& slot = slots_[i];
+            if (slot.in_window != needed && slot.status != failure)
+                slot.status = failure == MotorStatusEx::Timeout ?
+                              MotorStatusEx::Timeout : MotorStatusEx::Cancelled;
+            if (out) out[i] = slot.status;
+        }
+        if (failure == MotorStatusEx::OK) {
+            for (auto& slot : slots_) slot.motor->raw().transport_drain_settle(20);
+        }
+        return failure;
     }
-
-    std::vector<Motor*> motors_;
 };
 
 }  // namespace mks_servo

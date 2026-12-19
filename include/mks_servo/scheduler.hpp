@@ -324,7 +324,7 @@ public:
             const std::uint64_t deadline = t0 + 2'000'000ull;
             bool reached = false;
             while (now_us() < deadline) {
-                auto e = raw.read_encoder_addition();
+                auto e = raw.read_encoder_addition(detail::remaining_us(deadline));
                 if (!e.ok()) break;
                 const std::int64_t diff = e.value - target;
                 const std::int64_t adiff = diff < 0 ? -diff : diff;
@@ -418,7 +418,8 @@ public:
             changed_.wait(lock, [this]{ return remaining_ == 0; });
             for (auto i = begin_; i < pool_.size(); ++i) {
                 const auto r = pool_[i]->result;
-                if (r == MotorStatusEx::OK) continue;
+                if (r == MotorStatusEx::OK ||
+                    (r == MotorStatusEx::LimitWarned && outcome != MotorStatusEx::OK)) continue;
                 if (outcome == MotorStatusEx::OK || outcome == MotorStatusEx::LimitWarned
                     || outcome == MotorStatusEx::DependencyFailed) outcome = r;
             }
@@ -583,9 +584,12 @@ private:
             fail(s, MotorStatusEx::TransportError);
             return;
         }
-        const std::int32_t delta = s->motor->angle_to_counts(s->angle_deg);
-        s->e0_counts     = e_start.value;
-        s->target_counts = e_start.value + delta;
+        const auto move = s->motor->prepare_relative(s->angle_deg, e_start.value, s->params);
+        if (!move.ok()) { fail(s, move.status); return; }
+        s->result = move.status;
+        const auto delta = move.value.wire_counts;
+        s->e0_counts = e_start.value;
+        s->target_counts = move.value.encoder_target;
 
         // 3. Dispatch. We use MOVE_REL because the firmware's internal
         // absolute-position tracker isn't kept in sync with the encoder
@@ -603,10 +607,12 @@ private:
             s->t_start_us.store(t0, std::memory_order_release);
         }
         auto disp = raw.move_relative_axis(delta,
-                                            s->params.rpm,
-                                            s->params.acc);
+                                            move.value.params.rpm,
+                                            move.value.params.acc);
         if (!disp.ok() || !disp.value) {
-            fail(s, disp.ok() ? MotorStatusEx::NotEnabled : MotorStatusEx::TransportError);
+            fail(s, disp.ok() ? MotorStatusEx::NotEnabled :
+                 disp.t_status == Transport::Status::OK ? MotorStatusEx::ParseError :
+                                                          MotorStatusEx::TransportError);
             return;
         }
 
@@ -625,7 +631,8 @@ private:
         constexpr int MAX_CONSEC_ERRORS = 2;
         while (now_us() < deadline) {
             if (cancelled_) { fail(s, MotorStatusEx::Cancelled); return; }
-            auto e = raw.read_encoder_addition();
+            auto e = raw.read_encoder_addition(detail::remaining_us(deadline));
+            if (!detail::remaining_us(deadline)) break;
             if (!e.ok()) {
                 in_window = 0;
                 if (++consec_errors > MAX_CONSEC_ERRORS) {
@@ -633,7 +640,7 @@ private:
                     return;
                 }
                 // Backoff to let the bus drain any stray bytes before retry.
-                sleep_us(2000);
+                sleep_us(std::min<std::uint64_t>(2000, detail::remaining_us(deadline)));
                 continue;
             }
             consec_errors = 0;

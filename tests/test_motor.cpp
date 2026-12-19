@@ -308,7 +308,7 @@ TEST_CASE("Motor::set_origin -> read() returns ~0 even with huge prior encoder")
     RawDriver d(p.transport, 0x01, 100'000);
     Motor m(d, {/*gear=*/1.0, /*offset=*/0});
 
-    constexpr std::int64_t HUGE_ENC = 12'345'678;  // ~754 motor revs accumulated
+    constexpr std::int64_t HUGE_ENC = 12'345'678'901;  // beyond int32
 
     std::thread t([&] {
         // set_origin sends SET_ZERO_POINT
@@ -511,5 +511,76 @@ TEST_CASE("A refused move without a confirmed stall never clears or retries") {
     peer.join();
     CHECK(r.status == MotorStatusEx::NotEnabled);
     CHECK(read_n(p.peer_fd, 1, 0).empty());
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Invalid coordinates and rejected commands send no motion frames") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 2000);
+    Motor m(d);
+    m.set_position_limits(-10, 10);
+    CHECK(m.dispatch_write(20) == Transport::Status::InvalidArg);
+    m.clear_position_limits();
+    CHECK(m.write(NAN).status == MotorStatusEx::InvalidArg);
+    CHECK(m.write(1e30).status == MotorStatusEx::InvalidArg);
+    CHECK(m.write(0, {}, true, -1).status == MotorStatusEx::InvalidArg);
+    m.set_gear_ratio(0);
+    CHECK(m.write(1).status == MotorStatusEx::InvalidArg);
+    CHECK(read_n(p.peer_fd, 1, 0).empty());
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Soft zero changes the user frame only") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 50000);
+    Motor m(d, {1, 4096});
+    const auto resp = make_encoder_response(-4096);
+    std::thread peer([&]{
+        (void)read_n(p.peer_fd, 4);
+        mock_write(p.peer_fd, resp.data(), resp.size());
+    });
+    const auto zero = m.set_origin_soft();
+    peer.join();
+    REQUIRE(zero.ok());
+    CHECK(m.firmware_target_for(90) == -4096);
+    CHECK(m.encoder_target_for(90) == 0);
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Missing post-zero encoder sample blocks motion until resynchronised") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 50000);
+    Motor m(d, {1, 4096});
+    std::thread peer([&]{
+        (void)read_n(p.peer_fd, 4);
+        const std::uint8_t ack[]{0xfb,1,0x92,1,0x8f};
+        mock_write(p.peer_fd, ack, 5);
+        (void)read_n(p.peer_fd, 4);
+    });
+    auto zero = m.set_origin();
+    peer.join();
+    CHECK_FALSE(zero.ok());
+    CHECK(m.write(90).status == MotorStatusEx::OriginUnknown);
+    CHECK(read_n(p.peer_fd, 1, 0).empty());
+    m.set_origin_offset_counts(5678);
+    CHECK(m.encoder_target_for(90) == 9774);
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("A missed encoder sample breaks the consecutive window") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 30000);
+    Motor m(d);
+    std::atomic<int> reads{0};
+    std::thread peer([&]{
+        while (reads < 4 && read_n(p.peer_fd, 4, 150).size() == 4) {
+            if (++reads == 2) continue;
+            const auto response = make_encoder_response(0);
+            mock_write(p.peer_fd, response.data(), response.size());
+        }
+    });
+    CHECK(m.wait_for_position(0, 0, 300000, 2, 0, 0) == MotorStatusEx::OK);
+    peer.join();
+    CHECK(reads.load() == 4);
     ::close(p.peer_fd);
 }

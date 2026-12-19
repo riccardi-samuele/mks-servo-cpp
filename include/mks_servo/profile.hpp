@@ -55,7 +55,7 @@ struct Profile {
     // [origin] — where the user-axis zero is
     struct Origin {
         bool          set_in_firmware       = true;
-        std::int32_t  encoder_offset_counts = 0;
+        std::int64_t  encoder_offset_counts = 0;
     } origin;
 
     // [characterization] — empirical results from CharacterizationSuite,

@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
 
     // enable_all
     auto en = g.enable_all(true);
-    if (!en.ok()) { std::fprintf(stderr, "enable_all failed\n"); return 2; }
+    if (!en.ok() || !en.value) { std::fprintf(stderr, "enable_all failed\n"); return 2; }
 
     // set_origin on the single member
     auto origin = m.set_origin();
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     };
 
     for (int r = 0; r < 3; ++r) {
-        std::int32_t targets[1] = { m.angle_to_counts(rounds[r][0].angle_deg) };
+        std::int64_t targets[1] = { m.encoder_target_for(rounds[r][0].angle_deg) };
 
         MotorStatusEx ds_per[1];
         const auto ds = g.dispatch_all(rounds[r], ds_per);

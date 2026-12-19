@@ -21,6 +21,7 @@
 #ifndef MKS_SERVO_MOTOR_HPP
 #define MKS_SERVO_MOTOR_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <ctime>
@@ -45,7 +46,7 @@ enum class OnViolation : std::uint8_t {
 // fields that are needed for math; full Profile lives elsewhere.
 struct Mechanical {
     double       gear_ratio              = 1.0;    // motor_rev / output_rev
-    std::int32_t origin_offset_counts    = 0;
+    std::int64_t origin_offset_counts    = 0;
 };
 
 struct PositionLimits {
@@ -98,14 +99,23 @@ class Motor {
 public:
     Motor(RawDriver& raw, Mechanical mech = {}) noexcept
         : raw_(raw)
-        , mech_(mech) {}
+        , mech_(mech)
+        , firmware_origin_(mech.origin_offset_counts) {}
 
     // ─── Configuration ─────────────────────────────────────────
     const Mechanical&     mechanical()      const noexcept { return mech_; }
-    void set_mechanical(const Mechanical& m) noexcept { mech_ = m; }
+    void set_mechanical(const Mechanical& m) noexcept {
+        mech_ = m;
+        set_origin_offset_counts(m.origin_offset_counts);
+    }
 
     void set_gear_ratio(double r)                  noexcept { mech_.gear_ratio = r; }
-    void set_origin_offset_counts(std::int32_t c)  noexcept { mech_.origin_offset_counts = c; }
+    // Caller asserts both zeros coincide at this encoder reading.
+    void set_origin_offset_counts(std::int64_t c) noexcept {
+        mech_.origin_offset_counts = firmware_origin_ = c;
+        origin_known_ = true;
+    }
+    bool origin_known() const noexcept { return origin_known_ && valid_encoder(firmware_origin_); }
 
     // Auto-clear stall protection on dispatch refusal.
     // If true, Motor::write detects when the firmware refuses a MOVE
@@ -137,63 +147,45 @@ public:
 
     // ─── Conversions ───────────────────────────────────────────
     //
-    // Two frames coexist after a SET_ZERO_POINT-based set_origin:
-    //
-    //  - The ENCODER FRAME: read_encoder_addition() returns a cumulative
-    //    count that is NEVER reset by SET_ZERO_POINT. set_origin captures
-    //    the encoder value at the moment of zeroing and stores it in
-    //    mech_.origin_offset_counts; counts_to_angle subtracts it so
-    //    m.read() returns 0 right after set_origin.
-    //
-    //  - The FIRMWARE FRAME: MOVE_ABS_AXIS targets are interpreted relative
-    //    to the firmware's internal axis position, which SET_ZERO_POINT
-    //    DOES reset to 0. So MOVE_ABS_AXIS(N) means "move to axis position
-    //    N", where N=0 is wherever set_origin was called from.
-    //
-    // For a "move to angle X" operation we need:
-    //   firmware_target_for(X) — what to send to MOVE_ABS_AXIS
-    //   encoder_target_for(X)  — what the encoder will read when we get there
-    // These differ by exactly mech_.origin_offset_counts.
-    //
-    // angle_to_counts / counts_to_angle below are inverses in the encoder
-    // frame; they are kept for back-compat and diagnostics. Internal code
-    // (Motor::write, dispatch_write, MotorGroup) uses firmware_target_for /
-    // encoder_target_for explicitly to avoid frame ambiguity.
+    // Absolute F5 targets and cumulative encoder readings can differ.
+    // A soft zero changes only the user origin. A hard zero anchors both.
+    struct PreparedMove {
+        std::int32_t wire_counts{};
+        std::int64_t encoder_target{};
+        MoveParams params{};
+    };
 
-    // Counts to send to MOVE_ABS_AXIS for the requested angle. Independent
-    // of origin_offset_counts because the firmware axis was zeroed by
-    // set_origin and the angle is interpreted relative to that zero.
+    // Pure preflight, including soft limits. Use this checked API for
+    // motion planning. The scalar diagnostic helpers below ignore limits
+    // and return zero when a conversion cannot be represented.
+    MResult<PreparedMove> prepare_absolute(double angle, MoveParams mp = {}) const noexcept {
+        return prepare(angle, mp, false, 0);
+    }
+    MResult<PreparedMove> prepare_relative(double delta, std::int64_t start,
+                                           MoveParams mp = {}) const noexcept {
+        return prepare(delta, mp, true, start);
+    }
+
     std::int32_t firmware_target_for(double angle_deg) const noexcept {
-        const double motor_deg = angle_deg * mech_.gear_ratio;
-        const double counts    = motor_deg * ENCODER_COUNTS_PER_REV / 360.0;
-        return static_cast<std::int32_t>(counts >= 0 ? counts + 0.5 : counts - 0.5);
+        return prepare(angle_deg, {}, false, 0, false).value.wire_counts;
     }
 
-    // Expected encoder_addition reading when the motor reaches the
-    // requested angle. Equals firmware_target_for(angle_deg) plus the
-    // origin_offset_counts captured at set_origin time.
-    std::int32_t encoder_target_for(double angle_deg) const noexcept {
-        const std::int64_t target = static_cast<std::int64_t>(firmware_target_for(angle_deg))
-                                  + static_cast<std::int64_t>(mech_.origin_offset_counts);
-        return static_cast<std::int32_t>(target);
+    std::int64_t encoder_target_for(double angle_deg) const noexcept {
+        return prepare(angle_deg, {}, false, 0, false).value.encoder_target;
     }
 
-    // Legacy: encoder-frame counts inverse of counts_to_angle. Kept so
-    // existing user code that calls it directly keeps working. For
-    // dispatching MOVE_ABS_AXIS, callers should use firmware_target_for
-    // instead — angle_to_counts will produce wrong targets when offset != 0.
+    // Legacy Q(angle) - offset, retained for source compatibility only.
+    // This is neither a relative delta nor the inverse of counts_to_angle.
     std::int32_t angle_to_counts(double angle_deg) const noexcept {
-        const double motor_deg = angle_deg * mech_.gear_ratio;
-        const double counts    = motor_deg * ENCODER_COUNTS_PER_REV / 360.0;
-        const std::int32_t rounded = static_cast<std::int32_t>(
-            counts >= 0 ? counts + 0.5 : counts - 0.5);
-        return static_cast<std::int32_t>(rounded - mech_.origin_offset_counts);
+        std::int64_t counts{};
+        if (!valid_encoder(mech_.origin_offset_counts) || !quantize(angle_deg, counts)) return 0;
+        counts -= mech_.origin_offset_counts;
+        return fits_wire(counts) ? static_cast<std::int32_t>(counts) : 0;
     }
 
     double counts_to_angle(std::int64_t counts) const noexcept {
-        const double motor_counts = static_cast<double>(counts - mech_.origin_offset_counts);
-        const double motor_deg    = motor_counts * 360.0 / ENCODER_COUNTS_PER_REV;
-        return motor_deg / mech_.gear_ratio;
+        const double diff = static_cast<double>(counts) - static_cast<double>(mech_.origin_offset_counts);
+        return diff * 360.0 / ENCODER_COUNTS_PER_REV / mech_.gear_ratio;
     }
 
     // ─── Level 0: write / read ─────────────────────────────────
@@ -217,31 +209,27 @@ public:
                         bool           blocking            = true,
                         std::int32_t   tolerance_counts    = 50,   // ~1.1°
                         std::uint64_t  timeout_us          = 5'000'000) noexcept {
+        if (blocking && (tolerance_counts < 0 || !timeout_us))
+            return {false, MotorStatusEx::InvalidArg};
+        const auto move = prepare_absolute(angle_deg, mp);
+        if (!move.ok()) return {false, move.status};
+        auto result = send_prepared(move.value);
+        if (!result.ok()) return result;
+        if (blocking) {
+            const auto status = wait_for_position(move.value.encoder_target, tolerance_counts, timeout_us);
+            if (status != MotorStatusEx::OK) return {false, status};
+        }
+        return {true, move.status};
+    }
+
+private:
+    friend class MotorGroup;
+
+    MResult<bool> send_prepared(const PreparedMove& move) noexcept {
         MResult<bool> out;
-
-        // Apply position policy (mutates angle_deg if Clamp).
-        const auto pos_outcome = apply_position_policy(angle_deg);
-        if (pos_outcome == MotorStatusEx::LimitExceeded) {
-            out.status = MotorStatusEx::LimitExceeded;
-            return out;
-        }
-
-        // Apply speed policy.
-        std::uint16_t rpm = mp.rpm;
-        const auto spd_outcome = apply_speed_policy(rpm);
-        if (spd_outcome == MotorStatusEx::LimitExceeded) {
-            out.status = MotorStatusEx::LimitExceeded;
-            return out;
-        }
-
-        // Two targets — different frames. firmware_target is what
-        // MOVE_ABS_AXIS understands (firmware axis position, zeroed by
-        // SET_ZERO_POINT). encoder_target is what wait_for_position
-        // compares against (encoder_addition, NOT reset by SET_ZERO_POINT).
-        // They differ by origin_offset_counts; mixing them up after a
-        // set_origin produces huge unintended moves.
-        const std::int32_t firmware_target = firmware_target_for(angle_deg);
-        const std::int32_t encoder_target  = encoder_target_for(angle_deg);
+        const auto firmware_target = move.wire_counts;
+        const auto mp = move.params;
+        const auto rpm = mp.rpm;
         // Use the ack-waiting MOVE: it reads the firmware's "started"
         // response (the 1st of two it emits per move). This leaves only
         // the "complete" response in the bus buffer, which drain_input on
@@ -284,43 +272,21 @@ public:
             return out;
         }
 
-        if (blocking) {
-            const auto wait_status = wait_for_position(encoder_target,
-                                                       tolerance_counts,
-                                                       timeout_us);
-            if (wait_status != MotorStatusEx::OK) {
-                out.status = wait_status;
-                return out;
-            }
-            // wait_for_position has its own settle_drain pass that absorbs
-            // the firmware's trailing "complete" ack — no extra step needed.
-        }
-
-        out.value  = true;
-        out.status = (pos_outcome == MotorStatusEx::LimitWarned
-                   || spd_outcome == MotorStatusEx::LimitWarned)
-                       ? MotorStatusEx::LimitWarned
-                       : MotorStatusEx::OK;
-        return out;
+        return {true, MotorStatusEx::OK};
     }
 
-    // Fire-and-forget move (no ack, no blocking wait). For RT use cases.
+public:
+    // Fire-and-forget. Inspect prepare_absolute first for detailed status.
     Transport::Status dispatch_write(double angle_deg, MoveParams mp = {}) noexcept {
-        // Clamp policy only; reject becomes a no-op here (no Result to signal).
-        if (pos_lim_.enabled && pos_lim_.policy == OnViolation::Clamp) {
-            if (angle_deg < pos_lim_.min_deg) angle_deg = pos_lim_.min_deg;
-            if (angle_deg > pos_lim_.max_deg) angle_deg = pos_lim_.max_deg;
-        }
-        std::uint16_t rpm = mp.rpm;
-        if (spd_lim_.enabled && rpm > spd_lim_.max_rpm
-            && spd_lim_.policy == OnViolation::Clamp) {
-            rpm = spd_lim_.max_rpm;
-        }
-        const std::int32_t firmware_target = firmware_target_for(angle_deg);
-        return raw_.dispatch_move_absolute_axis(firmware_target, rpm, mp.acc);
+        const auto move = prepare_absolute(angle_deg, mp);
+        if (!move.ok()) return Transport::Status::InvalidArg;
+        return raw_.dispatch_move_absolute_axis(move.value.wire_counts,
+                                                move.value.params.rpm, move.value.params.acc);
     }
 
     MResult<double> read() noexcept {
+        if (!origin_known()) return {0, MotorStatusEx::OriginUnknown};
+        if (!valid_ratio()) return {0, MotorStatusEx::InvalidArg};
         MResult<double> out;
         const auto r = raw_.read_encoder_addition();
         if (!r.ok()) {
@@ -330,11 +296,13 @@ public:
             return out;
         }
         out.value = counts_to_angle(r.value);
+        if (!std::isfinite(out.value)) out.status = MotorStatusEx::InvalidArg;
         return out;
     }
 
     // Following error in output-axis degrees (driver units → degrees).
     MResult<double> error() noexcept {
+        if (!valid_ratio()) return {0, MotorStatusEx::InvalidArg};
         MResult<double> out;
         const auto r = raw_.read_angle_error();
         if (!r.ok()) {
@@ -393,74 +361,27 @@ public:
     // ─── Origin ───────────────────────────────────────────────
     // Set the current physical position as the new zero (cmd 0x92).
     //
-    // This is the "hard" variant: it writes the firmware's internal
-    // absolute-position counter and persists in flash. Required before
-    // MOVE_ABS_AXIS commands make sense in user-axis degrees, because
-    // MOVE_ABS_AXIS targets are interpreted in the firmware's reference
-    // frame — not the encoder accumulation register.
-    //
-    // After this call, the encoder addition value at this moment becomes
-    // the new lib-side origin: m.read() will return ~0, and subsequent
-    // counts_to_angle conversions are relative to that point. This matters
-    // because SET_ZERO_POINT resets the FIRMWARE'S axis position, but
-    // the encoder accumulation register (the one read_encoder_addition
-    // reports) is NEVER reset by SET_ZERO_POINT — it keeps growing
-    // monotonically from power-on. If we left the lib-side offset at 0
-    // after a SET_ZERO_POINT that follows e.g. a long MOVE_SPEED rotation,
-    // the two frames would diverge: m.read() would return a huge cumulative
-    // angle while MOVE_ABS_AXIS targets would refer to a freshly-zeroed
-    // axis. write(angle) would then compute angle_to_counts(read()+delta)
-    // and dispatch nonsensical absolute targets. Capturing the encoder
-    // here keeps everything consistent.
-    //
-    // The MKS firmware needs ~200 ms of settling time around flash writes
-    // (matches the Python reference's handling). We sleep before, then
-    // read the encoder post-write to capture the new origin.
-    //
-    // Caveat: origin_offset_counts is int32; if your application accumulates
-    // more than ~130'000 motor revolutions without calling set_origin again
-    // it will wrap. Call set_origin periodically in long-running rotational
-    // applications, or use set_origin_soft if you only need a lib-side
-    // origin shift without touching flash.
+    // A missing acknowledgement can mean the device already changed
+    // its zero. Never repeat the flash command on ambiguous feedback.
     MResult<bool> set_origin() noexcept {
-        MResult<bool> out;
         sleep_us(200'000);
-        auto r = raw_.set_zero_point();
-        if (r.t_status == Transport::Status::ReadTimeout) {
-            // Single retry, as the Python reference does.
-            sleep_us(500'000);
-            r = raw_.set_zero_point();
-        }
+        const auto r = raw_.set_zero_point();
         if (!r.ok()) {
-            out.status = (r.t_status != Transport::Status::OK)
-                ? MotorStatusEx::TransportError
-                : MotorStatusEx::ParseError;
-            return out;
+            origin_known_ = false;
+            return {false, io_error(r)};
         }
-        if (!r.value) {
-            out.status = MotorStatusEx::NotEnabled;
-            return out;
-        }
+        if (!r.value) return {false, MotorStatusEx::NotEnabled};
+        origin_known_ = false;
         sleep_us(200'000);
-        // Capture the encoder reading post-SET_ZERO_POINT so the lib's
-        // user frame is anchored at the moment of zeroing. If the read
-        // fails we fall back to offset=0 (old behavior) — caller can
-        // detect by checking m.read() after set_origin.
-        auto e = raw_.read_encoder_addition();
-        if (e.ok()) {
-            mech_.origin_offset_counts = static_cast<std::int32_t>(e.value);
-        } else {
-            mech_.origin_offset_counts = 0;
-        }
-        out.value = true;
-        return out;
+        const auto e = raw_.read_encoder_addition();
+        if (!e.ok()) return {false, io_error(e)};
+        set_origin_offset_counts(e.value);
+        return {true, MotorStatusEx::OK};
     }
 
-    // Software-only origin shift: captures the current encoder counts as
-    // the new in-memory zero. Does NOT touch firmware. Use with caution —
-    // MOVE_ABS_AXIS will still be interpreted in the firmware's frame, so
-    // mixing this with absolute moves produces surprising results.
+    // Shift user zero without changing the known firmware origin.
     MResult<bool> set_origin_soft() noexcept {
+        if (!origin_known()) return {false, MotorStatusEx::OriginUnknown};
         MResult<bool> out;
         const auto r = raw_.read_encoder_addition();
         if (!r.ok()) {
@@ -469,7 +390,7 @@ public:
                 : MotorStatusEx::ParseError;
             return out;
         }
-        mech_.origin_offset_counts = static_cast<std::int32_t>(r.value);
+        mech_.origin_offset_counts = r.value;
         out.value = true;
         return out;
     }
@@ -501,13 +422,15 @@ public:
     // need this to avoid the next move picking up the stray ack as its
     // own response. Set to 0 if you'll handle drain yourself
     // (e.g. high-frequency pipelined use).
-    MotorStatusEx wait_for_position(std::int32_t   target_counts,
+    MotorStatusEx wait_for_position(std::int64_t   target_counts,
                                     std::int32_t   tolerance_counts,
                                     std::uint64_t  timeout_us,
                                     int            consecutive_in_window = 2,
                                     std::uint64_t  poll_interval_us = 0,
                                     int            settle_drain_ms = 15) noexcept {
-        const std::uint64_t deadline = monotonic_us() + timeout_us;
+        if (!valid_encoder(target_counts) || tolerance_counts < 0 ||
+            consecutive_in_window <= 0 || settle_drain_ms < 0) return MotorStatusEx::InvalidArg;
+        const auto deadline = detail::deadline_after(timeout_us);
         int in_window = 0;
         // Tolerate up to 2 consecutive bus glitches before propagating —
         // back-to-back encoder polling occasionally races with a stray
@@ -521,17 +444,18 @@ public:
         // at ~1 ms apart) still surfaces immediately.
         int consec_errors = 0;
         constexpr int MAX_CONSEC_ERRORS = 2;
-        while (true) {
-            const auto r = raw_.read_encoder_addition();
+        while (const auto budget = detail::remaining_us(deadline)) {
+            const auto r = raw_.read_encoder_addition(budget);
+            if (!detail::remaining_us(deadline)) return MotorStatusEx::Timeout;
             if (!r.ok()) {
+                in_window = 0;
                 if (++consec_errors > MAX_CONSEC_ERRORS) {
                     return (r.t_status != Transport::Status::OK)
                         ? MotorStatusEx::TransportError
                         : MotorStatusEx::ParseError;
                 }
-                if (monotonic_us() >= deadline) return MotorStatusEx::Timeout;
                 // Small backoff helps the bus drain stray bytes before retry.
-                sleep_us(2000);
+                sleep_us(std::min<std::uint64_t>(2000, detail::remaining_us(deadline)));
                 continue;
             }
             consec_errors = 0;
@@ -547,9 +471,9 @@ public:
             } else {
                 in_window = 0;
             }
-            if (monotonic_us() >= deadline) return MotorStatusEx::Timeout;
-            if (poll_interval_us > 0) sleep_us(poll_interval_us);
+            if (poll_interval_us) sleep_us(std::min(poll_interval_us, detail::remaining_us(deadline)));
         }
+        return MotorStatusEx::Timeout;
     }
 
 private:
@@ -559,11 +483,57 @@ private:
             ? MotorStatusEx::ParseError : MotorStatusEx::TransportError;
     }
 
-    static std::uint64_t monotonic_us() noexcept {
-        struct timespec ts;
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000ull
-             + static_cast<std::uint64_t>(ts.tv_nsec) / 1000ull;
+    static bool valid_encoder(std::int64_t counts) noexcept {
+        constexpr std::int64_t bound = std::int64_t{1} << 47;
+        return counts >= -bound && counts < bound;
+    }
+
+    static bool fits_wire(std::int64_t n) noexcept { return n >= INT32_MIN && n <= INT32_MAX; }
+
+    bool valid_ratio() const noexcept {
+        return std::isfinite(mech_.gear_ratio) && mech_.gear_ratio > 0;
+    }
+
+    bool quantize(double angle, std::int64_t& counts) const noexcept {
+        if (!valid_ratio() || !std::isfinite(angle)) return false;
+        const auto n = std::round(static_cast<long double>(angle) * mech_.gear_ratio
+                                  * ENCODER_COUNTS_PER_REV / 360.0L);
+        // The largest possible difference between signed 48-bit readings.
+        if (!std::isfinite(n) || std::abs(n) >= 0x1p48L) return false;
+        counts = static_cast<std::int64_t>(n);
+        return true;
+    }
+
+    MResult<PreparedMove> prepare(double angle, MoveParams mp, bool relative,
+                                  std::int64_t start, bool limits = true) const noexcept {
+        constexpr MResult<PreparedMove> invalid{{}, MotorStatusEx::InvalidArg};
+        if (!origin_known()) return {{}, MotorStatusEx::OriginUnknown};
+        if (!valid_ratio() || !std::isfinite(angle) || !valid_encoder(start)) return invalid;
+        const double requested = relative ? counts_to_angle(start) + angle : angle;
+        if (!std::isfinite(requested)) return invalid;
+        double endpoint = requested;
+        auto status = MotorStatusEx::OK;
+        if (limits) {
+            if (pos_lim_.enabled && (!std::isfinite(pos_lim_.min_deg) ||
+                !std::isfinite(pos_lim_.max_deg) || pos_lim_.min_deg > pos_lim_.max_deg ||
+                pos_lim_.policy > OnViolation::Warn)) return invalid;
+            if (spd_lim_.enabled && spd_lim_.policy > OnViolation::Warn) return invalid;
+            status = apply_position_policy(endpoint);
+            if (status == MotorStatusEx::LimitExceeded) return {{}, status};
+            const auto speed = apply_speed_policy(mp.rpm);
+            if (speed == MotorStatusEx::LimitExceeded) return {{}, speed};
+            if (speed == MotorStatusEx::LimitWarned) status = speed;
+        }
+        if (!mp.rpm || mp.rpm > 3000) return invalid;
+        // An unclamped F4 is a pure delta. Only a clamped endpoint needs
+        // converting back from the absolute user frame.
+        const bool pure_delta = relative && endpoint == requested;
+        std::int64_t counts{};
+        if (!quantize(pure_delta ? angle : endpoint, counts)) return invalid;
+        const auto target = counts + (pure_delta ? start : mech_.origin_offset_counts);
+        const auto wire = target - (relative ? start : firmware_origin_);
+        if (!valid_encoder(target) || !fits_wire(wire)) return invalid;
+        return {{static_cast<std::int32_t>(wire), target, mp}, status};
     }
 
     static void sleep_us(std::uint64_t us) noexcept {
@@ -606,6 +576,8 @@ private:
 
     RawDriver&     raw_;
     Mechanical     mech_{};
+    std::int64_t   firmware_origin_{};
+    bool           origin_known_ = true;
     PositionLimits pos_lim_{};
     SpeedLimits    spd_lim_{};
     bool           auto_clear_protection_ = false;
