@@ -4,28 +4,21 @@
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![license](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 
-Header-only C++17 library for MKS SERVO42D RS-485 stepper drivers
-(NEMA17 / NEMA23). Zero allocation in the hot path, no exceptions in
-the I/O path, real-time scheduling friendly. Wire-protocol-compatible
-with the Python [`mks-servo`](https://github.com/riccardi-samuele/mks-servo)
-reference, byte-for-byte.
+Header-only C++17 library for MKS SERVO42D RS-485 stepper drivers.
+The Linux transport supports serial adapters and local test descriptors.
+The [Python reference](https://github.com/riccardi-samuele/mks-servo)
+provided the original frame vectors.
+
+**Working without hardware?** [Run the offline suite and inspect a planned
+move](docs/offline_validation.md). The hardware examples can change stored
+settings and move connected motors.
 
 ## What this library provides
 
-A small, focused surface for talking to MKS SERVO42D drivers from C++
-without dragging in a Python runtime, exceptions, dynamic allocation,
-or a GIL. It fills a gap in the MKS ecosystem: a community-grade C++
-binding suitable for real-time control loops, robotics frameworks
-(ROS 2, ros2_control, custom orchestrators), embedded targets, and
-any other context where the Python reference can't be embedded.
-
-The design priorities, in order:
-
-1. **Wire-correct.** Frame encoding / decoding matches the firmware
-   manual and is HIL-validated against a live driver.
-2. **Predictable.** No exceptions, no heap allocations on the hot
-   path, no hidden global state. Every failure path is an enum
-   return that the caller can branch on.
+1. **Wire format.** Frame tests check encoding and decoding against known
+   vectors. Hardware behavior depends on the firmware and operating mode.
+2. **Predictability.** The I/O path uses explicit status returns and fixed
+   frame buffers. Group polling reuses storage reserved at registration.
 3. **Real-time friendly.** Optional `rt.hpp` helpers for `mlockall`,
    `SCHED_FIFO`, and core pinning; the library never calls them
    internally so callers stay in control.
@@ -57,17 +50,22 @@ using namespace mks_servo;
 
 int main() {
     Transport t;
-    t.open("/dev/ttyUSB0", 256000);
+    if (t.open("/dev/ttyUSB0", 256000) != Transport::Status::OK) return 1;
 
     RawDriver raw(t, /*slave_addr=*/1);
     Motor     m(raw, Mechanical{/*gear_ratio=*/1.0, /*offset=*/0});
 
-    raw.enable(true);
-    m.set_origin();                          // current position = 0°
-    m.write(90.0, {/*rpm=*/600, /*acc=*/200}); // blocking; polls encoder
-    auto pos = m.read();                     // → ~90.0
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) return 2;
+    if (!m.set_origin().ok()) return 3;  // changes the firmware zero
+    const auto moved = m.write(90.0, {600, 200});
+    if (!moved.ok()) return 4;
+    return m.read().ok() ? 0 : 5;
 }
 ```
+
+This hardware example leaves the drive enabled. Applications must handle
+shutdown and recovery for their mechanism.
 
 ## API levels
 
@@ -79,17 +77,17 @@ what you need.
 | Scheduler | `scheduler.hpp` | `Scheduler::move/run`, `MotorProfile`, DAG triggers (`after`, `at_progress`, `at_time_after_start`, `at_time_before_end`) | Choreographed multi-motor moves with cross-bus dependencies |
 | Group | `motor_group.hpp` | `MotorGroup::dispatch_all`, `wait_all_settled` | N motors, N dedicated buses, parallel/synchronous batch |
 | 0 + 1 | `motor.hpp` | `Motor::write/read/move_relative`, soft limits, set_origin | Day-to-day single-motor control |
-| 3 | `raw_driver.hpp` | `RawDriver` — 1:1 wrapper over every firmware opcode | Power-user / debugging |
+| 3 | `raw_driver.hpp` | `RawDriver` — wrappers for supported firmware opcodes | Power-user / debugging |
 | Wire | `protocol.hpp` | `build_frame`, `parse_frame`, `checksum8` | Custom framing, tests |
 | RT | `rt.hpp` (optional) | `lock_memory`, `set_realtime_priority`, `pin_thread_to_core` | Sub-ms determinism |
 
 For multi-motor control there are two abstractions, in increasing power:
 
-- **`MotorGroup`** — synchronous batch: dispatch the same kind of move to
-  every motor at once, then wait for the slowest. Right for "all motors
-  do the same thing at the same time".
+- **`MotorGroup`** validates all targets, then sends commands sequentially
+  and polls accepted targets in round-robin order. A runtime refusal can
+  leave other motors in motion.
 - **`Scheduler`** — DAG of moves with explicit dependencies. Per-motor
-  worker threads (one per bus, no shared locks), four trigger primitives
+  worker threads (one per bus), four trigger primitives
   (`.after()`, `.at_progress(other, 0.5)`, `.at_time_after_start(other, ms)`,
   `.at_time_before_end(other, ms)`), and per-motor `MotorProfile` so a
   heterogeneous fleet (different firmware versions, different work_modes)
@@ -97,16 +95,16 @@ For multi-motor control there are two abstractions, in increasing power:
 
 ## Topology
 
-v1.0 supports **N motors on N dedicated USB-RS485 buses** — one motor per
+The library supports **N motors on N dedicated USB-RS485 buses** — one motor per
 adapter, in parallel. Shared-bus (multiple motors on one adapter) is on
 the roadmap but isn't HIL-validated yet, so it isn't shipped.
 
 ```
 host  ──/dev/ttyUSB0── motor 0
       ──/dev/ttyUSB1── motor 1
-      ──/dev/ttyUSB2── motor 2          ── independent state, no
-      ──/dev/ttyUSB3── motor 3             shared locks, no GIL
-      ──/dev/ttyUSB4── motor 4             contention
+      ──/dev/ttyUSB2── motor 2
+      ──/dev/ttyUSB3── motor 3
+      ──/dev/ttyUSB4── motor 4
       ──/dev/ttyUSB5── motor 5
 ```
 
@@ -115,9 +113,9 @@ host  ──/dev/ttyUSB0── motor 0
 | | |
 |---|---|
 | Header-only | Drop into any project via `FetchContent` or `find_package`. |
-| Zero allocation in the hot path | All buffers are `std::array` on stack — no `std::string`, no `std::vector` per call. |
+| Zero allocation in the hot path | I/O uses fixed buffers. Register motors and build plans before execution. |
 | No exceptions in I/O | Errors are returned as enums (`Transport::Status`, `MotorStatusEx`). |
-| `constexpr` where free | Frame helpers usable at compile time for static tests. |
+| `constexpr` where free | Checksum helper usable at compile time for static tests. |
 | C++17 baseline, C++20-clean | Builds and tests under both standards. |
 | Wire-compatible with the Python lib | Mock-suite vectors are taken from the Python tests verbatim. |
 | Linux first | macOS and Windows backends are planned. Library compiles on macOS/Windows but the transport layer is currently Linux-only. |
@@ -132,7 +130,7 @@ include/mks_servo/
   motor.hpp         Level 0/1 ergonomic API, soft limits, set_origin
   motor_group.hpp   N-bus N-motor synchronous batch
   scheduler.hpp     DAG-of-moves with cross-motor triggers + MotorProfile
-  envelope.hpp      Auto-calibration (RPM/acc envelope) + disk cache
+  envelope.hpp      Operating-point measurements + disk cache
   characterize.hpp  P1/P3/P5/S2 empirical characterisation suite
   diagnostics.hpp   Bus/motor health probes
   profile.hpp       Move profile helpers
@@ -154,8 +152,8 @@ examples/
   hil_soak.cpp                    — 200+ moves continuous; rare-fault detection
   stress_read.cpp                 — encoder polling at line rate
   rt_demo.cpp                     — show what rt.hpp can install on this user
-  hil_envelope.cpp                — auto_calibrate + cache demo
-  hil_auto_calibrate.cpp          — Envelope full sweep
+  hil_envelope.cpp                — full sweep
+  hil_auto_calibrate.cpp          — auto_calibrate + cache demo
   hil_voltage_setup.cpp           — work_current tuning helper
   hil_single_motor_bench.cpp      — per-motor characterisation (motion-only timing)
   hil_scheduler.cpp               — Scheduler 2-motor trigger primitives
@@ -177,16 +175,15 @@ tests/
 
 ## Validation
 
-Every module has both mock and HIL coverage:
+The [offline coverage map](docs/offline_validation.md) describes the
+regressions covered by CTest. The hardware measurements below are historical.
+The current unreleased changes still need validation on real motors.
 
-| Area | Mock | HIL on live NEMA17 + 12V supply |
+| Area | Offline coverage | Earlier bench observations |
 |---|---|---|
-| Protocol / wire format | 55 cases, 215 assertions | byte-for-byte vs Python lib |
-| Transport (termios2, baud, scan) | smoke + frame-scan corner cases | 5000-read stress, 0 failures |
-| RawDriver | 9 cases incl. stray frames | every opcode used by Motor |
-| Motor (Level 0/1) | 10 cases | move_quarter_turn 5/5 |
-| MotorGroup | 6 cases | hil_motor_group 5/5 |
-| Scheduler / MotorProfile | 8 cases, 67 assertions incl. race regression | 3-motor, all 5 phases, 10/10 choreography |
+| Protocol and transport | Frame vectors, PTY, timeout and resynchronization | 5000-read stress, 0 failures |
+| Motor and group | Coordinates, limits, feedback and ACK handling | Quarter turn and group examples, 5/5 |
+| Scheduler | Dependencies, repeated plans and abort | 3 motors, 10/10 choreography |
 | Soak | — | **200/200 moves continuous, 0 failures** |
 | Benchmark vs Python | — | 44.3 ms mean (vs Python 41.7 ms) at 256k baud |
 | Single-motor t_90deg (V1.0.9 SR_CLOSE) | — | **39.89 ms ± 0.025 ms** motion-only |
@@ -203,8 +200,9 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Optional: `-DMKS_SERVO_WERROR=ON` to treat warnings as errors,
-`-DMKS_SERVO_BUILD_EXAMPLES=OFF` to skip examples.
+Use `-DMKS_SERVO_WERROR=ON` for strict warnings or
+`-DMKS_SERVO_BUILD_EXAMPLES=OFF` to skip examples. Tests and examples
+default to off when another CMake project includes this one.
 
 ## License
 

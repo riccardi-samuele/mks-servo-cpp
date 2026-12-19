@@ -54,15 +54,30 @@ auto must_read(Motor& m) {
 
 ## Zero allocation in the hot path
 
-All frame buffers are `std::array<std::uint8_t, MAX_FRAME_SIZE>` on the
-stack (16 bytes). `RawDriver`, `Transport`, and `Motor` carry no
-container fields. The only heap allocation in the library is
-`MotorGroup`'s `std::vector<Motor*>`, which is touched only at setup
-time (`add()`), never on the hot path.
+Frame buffers have fixed capacity. Group polling uses scratch storage
+allocated when adding motors. Scheduler registration and submission can
+allocate. Keep plan building, characterization and cache I/O outside the
+time-critical loop.
 
-`build_frame` and `checksum8` are `constexpr`-evaluable when their
-inputs are constants — the protocol tests exercise this with
-`static_assert`.
+## Request and motion contracts
+
+The driver uses one monotonic timeout across request writing and response
+scanning. The scan budget also bounds work under continuous noise. A
+descriptor supplied to the adopting constructor must be nonblocking to
+bound writes under backpressure. Keep one owner per transport.
+
+A blocking write first waits for the start response. Its position timeout
+covers the subsequent encoder polls, including retries and intervals.
+A failed read resets the consecutive sample count. Post-arrival draining
+is separate and can add 15 ms for a motor or 20 ms per group member.
+Operating-system scheduling and USB latency also affect observed duration.
+
+[Coordinate conventions and regression tests](offline_validation.md)
+describe absolute targets, pure deltas, limit policies and the cache.
+The group validates the complete batch before issuing commands. During
+transmission each motor receives an independent attempt. On a runtime
+failure the caller can inspect the individual outcomes and must account
+for already accepted moves.
 
 ## Firmware quirks the implementation works around
 
@@ -72,8 +87,8 @@ understand why some methods do what they do.
 
 ### 1. Two responses per MOVE_*
 
-Every `MOVE_REL_AXIS` / `MOVE_ABS_AXIS` / `MOVE_*_PULSES` command emits
-**two** frames back:
+With response notifications enabled, the development firmware emits
+two responses for position commands.
 
 - `0x01` ("started") within a few ms of the command landing
 - `0x02` ("complete") when the motor's encoder has settled at the
@@ -85,20 +100,22 @@ its slow (200 ms) status polling effectively absorbs the second one
 between calls. The C++ port polls encoder positions much faster, so we
 need to be explicit:
 
-- `RawDriver::move_*_axis` reads the FIRST ack inline (consumes
-  "started").
-- `Motor::wait_for_position` calls `Transport::drain_input(20)` after
-  the encoder reaches its window, to absorb the "complete" before
-  returning to the caller. This is what makes chained moves race-free.
+- Wait for a start response matching address and opcode. Skip a stale
+  completion within the same deadline. A limit-switch event or synchronous
+  receipt cannot satisfy a start request.
+- Drain briefly after reaching the encoder window. The protocol cannot
+  distinguish two otherwise identical responses to successive commands.
+- Automatic recovery defaults to off. When enabled for an absolute write,
+  only an explicit refusal followed by confirmed stall and acknowledged
+  release permits one retry. A timeout alone never authorizes a retry.
 
-### 2. `read_motor_status` and `read_speed_rpm` are *not* safe during motion
+### 2. Feedback during position moves
 
 Quoting the Python lib's own warning, confirmed in our HIL tests: polling
 these registers during a closed-loop move can sabotage the move
-(truncated frames, the motor undershooting). The library uses
-`read_encoder_addition` everywhere it needs in-motion polling, because
-that one is a pure register read and doesn't interfere with the
-control loop.
+(truncated frames, the motor undershooting). Position waits use
+`read_encoder_addition`. S2 samples speed in velocity mode. P5 samples
+following error during a commanded sweep.
 
 ### 3. Polling rate is bounded by the bus baud rate
 
@@ -108,11 +125,9 @@ wire time:
 - 38400 baud → ~5 ms per transact → max ~200 polls/s
 - 256000 baud → ~1 ms per transact → max ~1000 polls/s
 
-Polling faster than this causes the firmware to drop frames. The
-library default `poll_interval_us = 50'000` (50 ms = 20 Hz) is
-conservative — safe at any supported baud. Benchmark and tight-loop
-callers should override based on their bus speed; see
-`bench_quarter_turn.cpp` for the 256k example (poll_interval_us = 0).
+Motor and scheduler position waits poll back-to-back by default.
+Group waits default to 50 ms between rounds. Choose an interval based
+on the bus and controller under test.
 
 ### 4. Stall protection on unloaded motors
 
@@ -129,8 +144,9 @@ inertia before pushing the parameters.
 `SET_ZERO_POINT`, `SET_BAUD`, `SET_WORK_CURRENT`, etc. are written to
 the driver's flash. The firmware is briefly unresponsive immediately
 after one of these (~200 ms). `Motor::set_origin` therefore sleeps
-200 ms before and after the `SET_ZERO_POINT` call, with a one-time
-retry on read-timeout — matching the Python reference's proven pattern.
+200 ms before the command and after a positive acknowledgement.
+An uncertain result or a failed follow-up encoder sample invalidates
+the origin. The library does not automatically repeat this flash write.
 
 ### 6. `MOVE_ABS_AXIS` "real-time target update" is conditional
 
@@ -190,15 +206,13 @@ CRC mismatch.
 1. Read enough bytes for one full frame.
 2. Look for `HEAD_UP` (`0xFB`) at the current scan position.
 3. Try `parse_frame` there.
-4. If CRC and opcode match, return.
+4. Check checksum, address and opcode. Skip stale completion events when waiting for a move start.
 5. Otherwise advance one byte and retry, refilling the buffer as needed.
 
 Capped by `MAX_SCAN_BYTES = 256` to prevent spinning on line noise.
 
-This adds maybe a microsecond of overhead per call on a clean bus and
-makes the library robust to up to ~30 bytes of stray frames per
-transact. Mock tests cover both the clean-bus path and the
-stray-frame path.
+The scan counter survives buffer compaction. A single monotonic deadline
+applies even when data arrives one byte at a time.
 
 ## Topology decisions
 
@@ -231,7 +245,7 @@ for validation.
 
 ## Measured numbers (development NEMA17 + 12V/3A supply)
 
-All values are mean over multiple HIL runs.
+These historical values predate the current offline fixes.
 
 | Operation | At 38400 baud | At 256000 baud |
 |---|---:|---:|
@@ -255,8 +269,6 @@ publishing comparisons.
   because it brings in a YAML parser dependency.
 - **`SharedTransport`** — multiple motors on one bus. Deferred until
   multi-motor hardware is available for HIL.
-- **`CharacterizationSuite`** — the Python lib's empirical motor
-  characterizer. Same reason as profile YAML.
 - **macOS / Windows transport** — header-only API is portable but
   `transport.hpp` currently uses Linux termios2. Patches welcome.
 

@@ -44,8 +44,32 @@ auto hC = sched.move(C, 90.0, MoveParams{2000, 255}).after(hB);
 auto worst = sched.run();
 ```
 
-That's it. Each motor gets its own dedicated worker thread, no shared
-locks, no GIL.
+Each bus has a dedicated worker. A mutex and condition variable coordinate
+plan publication, dispatch admission and completion. Workers release the
+mutex for bus I/O. Use a single submitting thread. During `run()`, only
+`abort()` may be called concurrently. Keep motors and buses alive and
+exclusive to the scheduler throughout execution.
+
+## Failure and lifetime rules
+
+- A move is a relative output angle. The worker reads its initial encoder
+  position and applies the motor's speed and endpoint limits before F4.
+- Cycles, references to another plan and invalid trigger values fail
+  validation before dispatch. The FIFO predecessor remains mandatory
+  when a cross-bus trigger is present.
+- A trigger requiring a started move waits for a positive start ACK.
+  Failure blocks pending successors with `DependencyFailed`. Independent
+  branches may finish. An overlapping move already admitted can still run
+  if its predecessor subsequently fails.
+- `run()` waits for every worker to release its queue. Inspect
+  `handle.state()->result` after return. Results survive subsequent plans
+  until `reset()` or destruction, which invalidate all handles. Reset
+  between plans to reclaim old states.
+- `abort()` cancels pending dispatches and waits for workers to release
+  their buses before trying F7 on each one. An outstanding transaction
+  or drain can delay this. Inspect `stop_acknowledged()` after abort.
+  The result describes firmware replies and cannot establish physical
+  standstill. A new plan may be submitted after recovery.
 
 ## Trigger primitives
 
@@ -63,8 +87,9 @@ motor waits for the previous one to complete.
 `at_time_before_end` needs `expected_duration_ms` populated on the
 referenced move. The Scheduler auto-populates it when a `MotorProfile`
 with `t_90deg_ms > 0` is installed (so call `probe_motor()` or use a
-preset); otherwise call `.with_expected_duration_ms()` on the handle
-manually.
+preset). Without a profile the fallback is 45 ms per 90 degrees.
+Use `.with_expected_duration_ms()` to override the estimate, especially
+for geared motors and clamped moves. These triggers are timing estimates.
 
 ### Examples
 
@@ -78,7 +103,7 @@ auto hB = sched.move(B, 90, {2000, 255}).at_progress(hA, 0.5);
 auto hA2 = sched.move(A, -90, {2000, 255});  // implicit .after(hA)
 ```
 
-**Synchronized stop** — both motors finish at the same wall time:
+**Estimated handoff** starts B around the expected end of A.
 
 ```cpp
 // A's profile reports t_90deg_ms; the at_time_before_end stagger
@@ -102,7 +127,7 @@ Fields:
 | `predispatch_drain_ms` | 5 | defensive bus flush before each move dispatches |
 | `inter_move_rest_us` | 100 000 | worker-thread sleep between consecutive moves on this motor |
 | `consecutive_in_window` | 2 | encoder reads within tolerance required before declaring complete |
-| `t_90deg_ms` | 0 | measured 90° move time; 0 = unknown (disables `at_time_before_end` auto-compute) |
+| `t_90deg_ms` | 0 | measured 90° move time; 0 selects the fallback estimate |
 
 The shipped presets cover the two HIL-validated configurations:
 
@@ -293,7 +318,7 @@ axis position in your code and use `m.write(absolute_target_deg, …)`:
 double target = 0.0;
 for (int i = 0; i < N; ++i) {
     target += (i & 1) ? -90.0 : 90.0;          // accumulates in user code
-    m.write(target, mp, /*blocking=*/true, /*tol_counts=*/50);
+    if (!m.write(target, mp, true, 50).ok()) break;
 }
 ```
 
@@ -302,33 +327,17 @@ targets the absolute axis position regardless of where the previous
 one happened to land. Single-move overshoot becomes a static offset,
 not a ratcheting drift.
 
-### 2. Confirm load-at-rest by polling the encoder, not by trusting "Stopped"
+### 2. Check encoder stability after arrival
 
-For compliant loads, replace blind `sleep_ms(settle)` calls with an
-adaptive wait that polls `read_encoder_addition` until consecutive
-reads agree to within a small threshold:
+The [two-motor example](../examples/hil_two_motor_sequential_compliant.cpp)
+requires all readings in its stability window to span at most two counts
+and stay within 50 counts of the effective target. With three readings
+15 ms apart the minimum observed interval is 30 ms, plus bus time.
+Checking just adjacent differences can miss slow cumulative drift.
 
-```cpp
-static double wait_until_stable(RawDriver& d, int cap_ms) {
-    auto t0 = now_us();
-    std::int64_t prev = d.read_encoder_addition().value;
-    int stable = 0;
-    while (stable < 3) {
-        sleep_ms(15);
-        std::int64_t cur = d.read_encoder_addition().value;
-        if (std::abs(cur - prev) <= 2) ++stable;
-        else                            stable = 0;
-        prev = cur;
-        if ((now_us() - t0) > (uint64_t)cap_ms * 1000) break;
-    }
-    return (now_us() - t0) / 1000.0;
-}
-```
-
-Typical wait on a free-running load: 15-30 ms (one or two poll
-intervals). On a heavy compliant load: 80-150 ms. The cap_ms ceiling
-protects against pathological cases where the load never reaches a
-rest state (e.g. a true mechanical bind).
+The example stops the sequence on a read error or a missed deadline.
+Stable encoder readings alone cannot confirm load position across a
+compliant coupling. Use independent feedback when the mechanism requires it.
 
 ### 3. Apply the settle wait symmetrically to every motor
 
@@ -338,33 +347,17 @@ each motor's move, not only after the first one. The bench example
 in `examples/hil_two_motor_sequential_compliant.cpp` walks through a
 2-motor variant of this pattern and a 50-cycle soak.
 
-### Holding current and the detent-recovery tradeoff
+### Holding current and detent recovery
 
-A detented load with **low holding current** (e.g. 10 %) will
-self-correct into its detent after each move: the detent spring
-overpowers the motor's holding torque and pulls the rotor through the
-last fraction of a degree. The motor's encoder shows a constant
-per-move offset, but the load is consistently at its detent rest
-state. This is the regime where the absolute-target pattern is
-self-healing — drift on the encoder doesn't translate into drift of
-the load.
-
-With **high holding current** (≥ 30-50 %), the motor wins against the
-detent spring and locks the rotor at the firmware's "good enough"
-stop position. The load stays slightly off its rest state. On a
-mechanically coupled multi-motor setup this accumulates across cycles
-and eventually jams the common mechanism.
-
-For detented loads on this firmware, **`holding_current = 10 %` is
-the safer default** for sequential coordination — the lower
-mechanical determinism is offset by the load's intrinsic
-self-recovery, and the lower idle current keeps the motor cooler.
-Note that `SET_HOLDING_CURRENT` requires a power-cycle to take
-effect (see `docs/setup_guide.md`).
+The historical bench notes describe a detented mechanism tested with
+a nominal 10% setting. Verify the actual command, mode, boot behavior
+and required holding torque before interpreting those observations.
+See the [setup guide](setup_guide.md) for the corrected opcode mapping.
 
 ## Performance numbers (HIL, 3 motors, 12V/5A)
 
-From `hil_scheduler_n3` (V1.0.9 SR_CLOSE) on a freshly idle fleet:
+Historical results from `hil_scheduler_n3` (V1.0.9 SR_CLOSE) predate
+the current synchronization and limit checks.
 
 | Pattern | Wall mean | σ |
 |---|---|---|

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Encoder offsets and targets use 64-bit storage. Rebuild consumers.
+  Absolute and relative preparation validate coordinates and limits.
+  Use positive gear ratios and nonzero position speeds up to 3000 RPM.
+- A missing zero acknowledgement or encoder sample invalidates the
+  origin. A software zero preserves the firmware reference.
+- Envelope cache v2 rejects old files. Cache misses require explicit
+  permission for automatic motion. Recommendations require ten successful
+  moves at the selected settings. See [migration notes](docs/offline_validation.md).
+- CMake subprojects default to building just the library.
+
+### Fixed
+- Synchronize worker generations, reject cyclic plans and skip pending
+  dependents of failed moves. Serialize cancellation with bus ownership.
+- Check response address and payload, bound writes and scans, and
+  distinguish stale completions from motion start acknowledgements.
+  Optional retries require confirmed stall and release.
+- Validate group commands before dispatch, wait for the applied target
+  after clamping and retain limit warnings.
+- Reject incomplete velocity and following-error tests. Validate mode,
+  subdivision and current limits before applying profile writes.
+- Correct the configuration constants for EN level, direction and
+  holding current. Earlier bench observations need hardware revalidation.
+
 ### Added
 - `examples/hil_two_motor_sequential_compliant.cpp` — coordination
   example for two motors driving a compliant or detented mechanical
@@ -23,10 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `docs/scheduler_guide.md` — new section on compliant/detented
   loads: why `move_relative(±step)` accumulates drift on coupled
   setups, why an asymmetric settle makes identical motors look
-  different, and why `holding_current = 10 %` is the safer default
-  when the load has detent self-recovery.
+  different, and why holding torque needs validation on each load.
 - `docs/setup_guide.md` — new section "Flash settings:
-  apply-immediately vs apply-on-boot". HIL-validated: `SET_BAUD` and
+  apply-immediately vs apply-on-boot". Earlier observations suggest `SET_BAUD` and
   `SET_HOLDING_CURRENT` ack=1 but require a power-cycle to take
   effect. `SET_WORK_CURRENT` applies live. Verifying any
   apply-on-boot change without rebooting can produce misleading
