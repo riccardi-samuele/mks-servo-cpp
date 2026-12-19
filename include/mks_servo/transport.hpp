@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#include <limits>
 
 #include <string.h>  // memmove
 
@@ -41,6 +42,26 @@
 #endif
 
 namespace mks_servo {
+
+namespace detail {
+inline std::uint64_t monotonic_us() noexcept {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000ull
+         + static_cast<std::uint64_t>(ts.tv_nsec) / 1000ull;
+}
+
+inline std::uint64_t deadline_after(std::uint64_t us) noexcept {
+    const auto now = monotonic_us();
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    return us > max - now ? max : now + us;
+}
+
+inline std::uint64_t remaining_us(std::uint64_t deadline) noexcept {
+    const auto now = monotonic_us();
+    return deadline > now ? deadline - now : 0;
+}
+}  // namespace detail
 
 class Transport {
 public:
@@ -134,14 +155,7 @@ public:
             return Status::ConfigFailed;
         }
 
-        // Switch fd back to blocking (poll handles timing); some kernels
-        // dislike non-blocking reads on serial devices in raw mode.
-        const int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
-            ::close(fd);
-            return Status::ConfigFailed;
-        }
-
+        // Keep O_NONBLOCK so backpressure cannot trap a timed write.
         fd_ = fd;
         return Status::OK;
     }
@@ -170,9 +184,10 @@ public:
     // per MOVE_* command — without the wait, the complete response can
     // linger here and corrupt subsequent transactions.
     void drain_input(int settle_ms = 0) noexcept {
-        if (fd_ < 0) return;
+        if (fd_ < 0 || settle_ms < 0) return;
         std::uint8_t junk[64];
-        for (;;) {
+        // Cap work even if unsolicited telemetry arrives continuously.
+        for (int batch = 0; batch < 16; ++batch) {
             struct pollfd pfd{};
             pfd.fd     = fd_;
             pfd.events = POLLIN;
@@ -185,91 +200,49 @@ public:
         ::ioctl(fd_, TCFLSH, TCIFLUSH);
     }
 
-    // Write all bytes. Loops over partial writes; returns WriteFailed on
-    // unrecoverable error.
-    Status write_all(const std::uint8_t* data, std::size_t n) noexcept {
+    Status write_all(const std::uint8_t* data, std::size_t n,
+                     std::uint64_t timeout_us = 500'000) noexcept {
+        return write_until(data, n, detail::deadline_after(timeout_us));
+    }
+
+    // Adopted descriptors must also be nonblocking for a hard write bound.
+    Status write_until(const std::uint8_t* data, std::size_t n,
+                       std::uint64_t deadline) noexcept {
         if (fd_ < 0) return Status::NotOpen;
-        if (n == 0)  return Status::OK;
+        if (n && !data) return Status::InvalidArg;
         std::size_t off = 0;
         while (off < n) {
+            if (wait_ready(POLLOUT, deadline, false) <= 0) return Status::WriteFailed;
             const ssize_t w = ::write(fd_, data + off, n - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                return Status::WriteFailed;
-            }
+            if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (w <= 0) return Status::WriteFailed;
             off += static_cast<std::size_t>(w);
         }
         return Status::OK;
     }
 
-    // Read exactly `n` bytes within `timeout_us` total microseconds.
-    // Uses poll() between read() calls so we time out at the requested
-    // resolution regardless of the kernel's TTY buffering.
-    Status read_exact(std::uint8_t* out,
-                      std::size_t   n,
+    Status read_exact(std::uint8_t* out, std::size_t n,
                       std::uint64_t timeout_us) noexcept {
+        return read_until(out, n, detail::deadline_after(timeout_us), timeout_us == 0);
+    }
+
+    Status read_until(std::uint8_t* out, std::size_t n,
+                      std::uint64_t deadline, bool immediate = false) noexcept {
         if (fd_ < 0) return Status::NotOpen;
-        if (n == 0)  return Status::OK;
-
-        // Convert microseconds to a relative deadline using poll's ms units.
-        // We loop because the poll timeout argument is per-call.
+        if (n && !out) return Status::InvalidArg;
         std::size_t got = 0;
-        std::uint64_t remaining_us = timeout_us;
-
         while (got < n) {
-            // poll() takes milliseconds; round up so we don't undershoot.
-            int timeout_ms;
-            if (remaining_us == 0) {
-                timeout_ms = 0;  // one last non-blocking check
-            } else if (remaining_us >= 1000) {
-                timeout_ms = static_cast<int>(remaining_us / 1000);
-            } else {
-                timeout_ms = 1;
-            }
-
-            struct pollfd pfd{};
-            pfd.fd     = fd_;
-            pfd.events = POLLIN;
-
-            const auto t_before = monotonic_us();
-            const int pr = ::poll(&pfd, 1, timeout_ms);
-            const auto t_after = monotonic_us();
-            const std::uint64_t spent = t_after - t_before;
-
-            if (pr < 0) {
-                if (errno == EINTR) {
-                    // Recompute remaining time and retry.
-                    if (spent >= remaining_us) return Status::ReadTimeout;
-                    remaining_us -= spent;
-                    continue;
-                }
-                return Status::ReadFailed;
-            }
-            if (pr == 0) {
-                return Status::ReadTimeout;
-            }
-
+            const int ready = wait_ready(POLLIN, deadline, immediate);
+            if (ready == 0) return Status::ReadTimeout;
+            if (ready < 0) return Status::ReadFailed;
             const ssize_t r = ::read(fd_, out + got, n - got);
-            if (r < 0) {
-                if (errno == EINTR) {
-                    if (spent >= remaining_us) return Status::ReadTimeout;
-                    remaining_us -= spent;
-                    continue;
-                }
-                return Status::ReadFailed;
+            if (r < 0 && (errno == EINTR || errno == EAGAIN)) {
+                if (immediate) return Status::ReadTimeout;
+                continue;
             }
-            if (r == 0) {
-                // EOF on a serial port is unusual but treat as failure.
-                return Status::ReadFailed;
-            }
+            if (r <= 0) return Status::ReadFailed;
             got += static_cast<std::size_t>(r);
-
-            if (spent >= remaining_us) {
-                // Out of time. Only OK if we already filled the buffer.
-                if (got >= n) return Status::OK;
-                return Status::ReadTimeout;
-            }
-            remaining_us -= spent;
+            if (!immediate && !detail::remaining_us(deadline)) return Status::ReadTimeout;
         }
         return Status::OK;
     }
@@ -277,11 +250,23 @@ public:
 private:
     int fd_ = -1;
 
-    static std::uint64_t monotonic_us() noexcept {
-        struct timespec ts;
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000ull
-             + static_cast<std::uint64_t>(ts.tv_nsec) / 1000ull;
+    int wait_ready(short events, std::uint64_t deadline, bool immediate) const noexcept {
+        for (;;) {
+            auto us = detail::remaining_us(deadline);
+            if (!immediate && !us) return 0;
+            // Keep each timespec representable even on 32-bit platforms.
+            constexpr std::uint64_t chunk = 3'600'000'000ull;
+            const auto part = us > chunk ? chunk : us;
+            const timespec ts{static_cast<time_t>(part / 1'000'000),
+                              static_cast<long>((part % 1'000'000) * 1000)};
+            pollfd pfd{fd_, events, 0};
+            const int rc = ::ppoll(&pfd, 1, &ts, nullptr);
+            if (rc < 0 && errno == EINTR && !immediate) continue;
+            if (rc == 0 && us > chunk) continue;
+            if (rc <= 0) return rc;
+            if (!immediate && !detail::remaining_us(deadline)) return 0;
+            return (pfd.revents & events) ? 1 : -1;
+        }
     }
 };
 
@@ -309,8 +294,14 @@ inline TransactResult transact(Transport&    transport,
                                const std::uint8_t* data,
                                std::size_t   data_len,
                                std::size_t   expected_payload_len,
-                               std::uint64_t timeout_us) noexcept {
+                               std::uint64_t timeout_us,
+                               bool expect_move_start = false) noexcept {
     TransactResult res;
+    if (expected_payload_len > MAX_FRAME_SIZE - FRAME_OVERHEAD) {
+        res.t_status = Transport::Status::InvalidArg;
+        return res;
+    }
+    const auto deadline = detail::deadline_after(timeout_us);
 
     std::uint8_t req[MAX_FRAME_SIZE];
     const auto req_n = build_frame(req, sizeof(req), addr, code, data, data_len);
@@ -321,15 +312,10 @@ inline TransactResult transact(Transport&    transport,
 
     transport.drain_input();
 
-    res.t_status = transport.write_all(req, req_n);
+    res.t_status = transport.write_until(req, req_n, deadline);
     if (res.t_status != Transport::Status::OK) return res;
 
     const std::size_t want = FRAME_OVERHEAD + expected_payload_len;
-    if (want > MAX_FRAME_SIZE) {
-        res.t_status = Transport::Status::InvalidArg;
-        return res;
-    }
-
     // Frame-scanning read loop. The MKS firmware sends *two* responses per
     // MOVE_* command (start + complete), so a previous fire-and-forget MOVE
     // can leave stray ack frames in the bus buffer. We sliding-window over
@@ -347,7 +333,7 @@ inline TransactResult transact(Transport&    transport,
     std::size_t  buf_n    = 0;
     std::size_t  scan_pos = 0;
 
-    while (scan_pos < MAX_SCAN_BYTES) {
+    for (std::size_t scanned = 0; scanned < MAX_SCAN_BYTES; ++scanned) {
         // Ensure buf[scan_pos..scan_pos+want) is filled. Compact when we'd
         // otherwise overflow the buffer.
         while (buf_n - scan_pos < want) {
@@ -357,15 +343,22 @@ inline TransactResult transact(Transport&    transport,
                 scan_pos = 0;
             }
             const std::size_t need = want - (buf_n - scan_pos);
-            res.t_status = transport.read_exact(buf + buf_n, need, timeout_us);
+            res.t_status = transport.read_until(buf + buf_n, need, deadline);
             if (res.t_status != Transport::Status::OK) return res;
             buf_n += need;
         }
 
         if (buf[scan_pos] == HEAD_UP) {
             const auto pf = parse_frame(buf + scan_pos, want);
-            if (pf.status == ParseStatus::OK
+            if (pf.status == ParseStatus::OK && pf.addr == addr
                 && (code == 0 || pf.code == code)) {
+                // A late completion of the previous move has the same opcode.
+                // Consume it without treating it as a refusal or retrying.
+                if (expect_move_start && pf.payload_len == 1 && pf.payload[0] == 2) {
+                    scan_pos += want;
+                    scanned += want - 1;
+                    continue;
+                }
                 res.t_status     = Transport::Status::OK;
                 res.parse_status = ParseStatus::OK;
                 res.addr         = pf.addr;

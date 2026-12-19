@@ -396,6 +396,14 @@ TEST_CASE("Motor::write returns NotEnabled on refused MOVE when auto_clear is of
     ::close(p.peer_fd);
 }
 
+static void confirm_stall(int fd) {
+    auto req = read_n(fd, 4);
+    REQUIRE(req.size() == 4);
+    REQUIRE(req[2] == 0x3e);
+    const std::uint8_t stall[]{0xfb,1,0x3e,1,0x3b};
+    mock_write(fd, stall, 5);
+}
+
 TEST_CASE("Motor::write recovers via release_protection + retry when auto_clear is on") {
     auto p = make_paired_transport();
     RawDriver d(p.transport, 0x01, 100'000);
@@ -415,6 +423,7 @@ TEST_CASE("Motor::write recovers via release_protection + retry when auto_clear 
             mock_write(p.peer_fd, frame, 5);
         }
 
+        confirm_stall(p.peer_fd);
         // 2. RELEASE_PROTECTION (0x3D, 4 bytes request).
         auto req2 = read_n(p.peer_fd, 4);
         REQUIRE(req2.size() == 4);
@@ -464,6 +473,7 @@ TEST_CASE("Motor::write surfaces NotEnabled if the retry also gets refused (auto
             frame[4] = mks_servo::checksum8(body, 4);
             mock_write(p.peer_fd, frame, 5);
             if (i == 0) {
+                confirm_stall(p.peer_fd);
                 auto rel = read_n(p.peer_fd, 4);
                 REQUIRE(rel.size() == 4);
                 std::uint8_t rb[] = {0xFB, 0x01, 0x3D, 0x01};
@@ -479,5 +489,27 @@ TEST_CASE("Motor::write surfaces NotEnabled if the retry also gets refused (auto
     t.join();
     CHECK_FALSE(r.ok());
     CHECK(r.status == MotorStatusEx::NotEnabled);
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("A refused move without a confirmed stall never clears or retries") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 20000);
+    Motor m(d);
+    m.set_auto_clear_protection(true);
+    std::thread peer([&]{
+        REQUIRE(read_n(p.peer_fd, 11).size() == 11);
+        const std::uint8_t refusal[]{0xfb,1,0xf5,0,0xf1};
+        mock_write(p.peer_fd, refusal, 5);
+        auto req = read_n(p.peer_fd, 4);
+        REQUIRE(req.size() == 4);
+        CHECK(req[2] == 0x3e);
+        const std::uint8_t no_stall[]{0xfb,1,0x3e,0,0x3a};
+        mock_write(p.peer_fd, no_stall, 5);
+    });
+    const auto r = m.write(45, {}, false);
+    peer.join();
+    CHECK(r.status == MotorStatusEx::NotEnabled);
+    CHECK(read_n(p.peer_fd, 1, 0).empty());
     ::close(p.peer_fd);
 }

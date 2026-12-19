@@ -169,15 +169,18 @@ previous value until the next power cycle. This is easy to miss
 because the ack on a non-immediate setting looks identical to the ack
 on an immediate one.
 
-Behaviour observed on V1.0.9 firmware (HIL-validated):
+Opcode mapping follows the RS485 V1.0.9 manual, sections 5.2.4–5.2.7.
+0x85 selects the EN level. Direction applies to pulse input, and the holding
+percentage applies to OPEN/CLOSE modes. Recheck boot behaviour on the
+target board before relying on the historical observations below.
 
 | Command | Opcode | Applies live? | Notes |
 |---|---|---|---|
 | `SET_WORK_CURRENT` | `0x83` | **Yes** | Bumping mA mid-session restores torque immediately. Verified by going from a stall regime to a clean-move regime without rebooting. |
-| `SET_HOLDING_CURRENT` | `0x86` | **No — needs power-cycle** | Changing the holding percent silently has no effect on the motor until next boot. The flash holds the new value, ready for the next start. |
+| `SET_HOLDING_CURRENT` | `0x9B` | **No — needs power-cycle** | Changing the holding percent silently has no effect on the motor until next boot. The flash holds the new value, ready for the next start. |
 | `SET_BAUD` | `0x8A` | **No — needs power-cycle** | Ack frame returned at the original baud, then the firmware keeps responding at the original baud. Reopening at the target baud fails until you reboot the motor. |
 | `set_work_mode` (SR_CLOSE / SR_vFOC) | `0x82` | Unverified (suspected on-boot) | Treat as apply-on-boot to be safe. |
-| `SET_DIRECTION` | `0x85` | Unverified (suspected on-boot) | Treat as apply-on-boot. |
+| `SET_DIRECTION` | `0x86` | Unverified (suspected on-boot) | Treat as apply-on-boot. |
 | `SET_SUBDIVISION` | `0x84` | Unverified (suspected on-boot) | Treat as apply-on-boot. |
 
 The safe operating procedure for any "apply-on-boot" change:

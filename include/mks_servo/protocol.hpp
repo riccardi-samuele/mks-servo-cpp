@@ -36,6 +36,7 @@ enum class ParseStatus : std::uint8_t {
     TooShort       = 1,
     BadHead        = 2,
     BadChecksum    = 3,
+    InvalidPayload = 4,
 };
 
 struct ParsedFrame {
@@ -69,8 +70,9 @@ inline std::size_t build_frame(std::uint8_t* out,
                                std::uint8_t code,
                                const std::uint8_t* data,
                                std::size_t data_len) noexcept {
+    if (!out || (data_len && !data) || out_capacity < FRAME_OVERHEAD
+        || data_len > out_capacity - FRAME_OVERHEAD) return 0;
     const std::size_t total = FRAME_OVERHEAD + data_len;
-    if (out_capacity < total) return 0;
     out[0] = HEAD_DOWN;
     out[1] = addr;
     out[2] = code;
@@ -96,7 +98,7 @@ inline std::size_t build_frame(std::array<std::uint8_t, N>& out,
 //   len:           number of bytes in buf
 inline ParsedFrame parse_frame(const std::uint8_t* buf, std::size_t len) noexcept {
     ParsedFrame f{};
-    if (len < FRAME_OVERHEAD) {
+    if (!buf || len < FRAME_OVERHEAD) {
         f.status = ParseStatus::TooShort;
         return f;
     }

@@ -45,8 +45,9 @@ inline constexpr std::uint8_t CALIBRATE             = 0x80;
 inline constexpr std::uint8_t SET_WORK_MODE         = 0x82;
 inline constexpr std::uint8_t SET_WORK_CURRENT      = 0x83;
 inline constexpr std::uint8_t SET_SUBDIVISION       = 0x84;
-inline constexpr std::uint8_t SET_DIRECTION         = 0x85;
-inline constexpr std::uint8_t SET_HOLDING_CURRENT   = 0x86;
+inline constexpr std::uint8_t SET_ENABLE_LEVEL      = 0x85;
+inline constexpr std::uint8_t SET_DIRECTION         = 0x86;
+inline constexpr std::uint8_t SET_HOLDING_CURRENT   = 0x9B;
 inline constexpr std::uint8_t SET_BAUD              = 0x8A;
 inline constexpr std::uint8_t SET_SLAVE_ADDR        = 0x8B;
 inline constexpr std::uint8_t SET_RESPOND_ACTIVE    = 0x8C;
@@ -129,7 +130,13 @@ public:
 
     // ─── Reads ──────────────────────────────────────────────────
     Result<std::int64_t> read_encoder_addition() noexcept {
-        auto r = txn(op::READ_ENCODER_ADDITION, nullptr, 0, 6);
+        return read_encoder_addition(timeout_us_);
+    }
+
+    Result<std::int64_t> read_encoder_addition(std::uint64_t budget_us) noexcept {
+        const auto timeout = budget_us < timeout_us_ ? budget_us : timeout_us_;
+        auto r = transact(transport_, addr_, op::READ_ENCODER_ADDITION,
+                          nullptr, 0, 6, timeout);
         Result<std::int64_t> out;
         out.t_status     = r.t_status;
         out.parse_status = r.parse_status;
@@ -175,7 +182,11 @@ public:
         Result<MotorStatus> out;
         out.t_status     = r.t_status;
         out.parse_status = r.parse_status;
-        if (out.ok()) out.value = static_cast<MotorStatus>(r.payload[0]);
+        if (out.ok()) {
+            if (r.payload[0] > static_cast<std::uint8_t>(MotorStatus::Calibrating))
+                out.parse_status = ParseStatus::InvalidPayload;
+            else out.value = static_cast<MotorStatus>(r.payload[0]);
+        }
         return out;
     }
 
@@ -197,6 +208,7 @@ public:
     Result<bool> move_relative_axis(std::int32_t  counts,
                                     std::uint16_t rpm,
                                     std::uint8_t  acc) noexcept {
+        if (rpm > 3000) return {false, Transport::Status::InvalidArg};
         std::uint8_t d[7];
         encode_move_axis(d, counts, rpm, acc);
         auto r = txn(op::MOVE_REL_AXIS, d, 7, 1);
@@ -206,6 +218,7 @@ public:
     Result<bool> move_absolute_axis(std::int32_t  counts,
                                     std::uint16_t rpm,
                                     std::uint8_t  acc) noexcept {
+        if (rpm > 3000) return {false, Transport::Status::InvalidArg};
         std::uint8_t d[7];
         encode_move_axis(d, counts, rpm, acc);
         auto r = txn(op::MOVE_ABS_AXIS, d, 7, 1);
@@ -225,13 +238,17 @@ public:
     Result<bool> move_speed(std::uint16_t rpm,
                             std::uint8_t  acc,
                             Direction     direction = Direction::CW) noexcept {
+        if (rpm > 3000 || (direction != Direction::CW && direction != Direction::CCW))
+            return {false, Transport::Status::InvalidArg};
         const std::uint8_t dir_bit = (direction == Direction::CCW) ? 0x80 : 0x00;
         const std::uint8_t d[3] = {
             static_cast<std::uint8_t>(dir_bit | ((rpm >> 8) & 0x0F)),
             static_cast<std::uint8_t>(rpm & 0xFF),
             acc,
         };
-        auto r = txn(op::MOVE_SPEED, d, 3, 1);
+        auto r = transact(transport_, addr_, op::MOVE_SPEED, d, 3, 1, timeout_us_, rpm != 0);
+        // F6 stop can acknowledge either deceleration (1) or a completed stop (2).
+        if (rpm == 0 && r.payload_len == 1 && r.payload[0] == 2) r.payload[0] = 1;
         return ack_to_bool(r);
     }
 
@@ -246,6 +263,7 @@ public:
     Transport::Status dispatch_move_relative_axis(std::int32_t  counts,
                                                   std::uint16_t rpm,
                                                   std::uint8_t  acc) noexcept {
+        if (rpm > 3000) return Transport::Status::InvalidArg;
         std::uint8_t d[7];
         encode_move_axis(d, counts, rpm, acc);
         return dispatch(op::MOVE_REL_AXIS, d, 7);
@@ -254,6 +272,7 @@ public:
     Transport::Status dispatch_move_absolute_axis(std::int32_t  counts,
                                                   std::uint16_t rpm,
                                                   std::uint8_t  acc) noexcept {
+        if (rpm > 3000) return Transport::Status::InvalidArg;
         std::uint8_t d[7];
         encode_move_axis(d, counts, rpm, acc);
         return dispatch(op::MOVE_ABS_AXIS, d, 7);
@@ -270,6 +289,7 @@ public:
     }
 
     Result<bool> set_subdivision(std::uint16_t microsteps) noexcept {
+        if (!microsteps || microsteps > 256) return {false, Transport::Status::InvalidArg};
         // Firmware encodes 256 microsteps as 0x00 (1-byte field).
         const std::uint8_t v = (microsteps == 256)
             ? 0x00
@@ -279,6 +299,7 @@ public:
     }
 
     Result<bool> set_work_mode(WorkMode m) noexcept {
+        if (m > WorkMode::SR_vFOC) return {false, Transport::Status::InvalidArg};
         const std::uint8_t v = static_cast<std::uint8_t>(m);
         auto r = txn(op::SET_WORK_MODE, &v, 1, 1);
         return ack_to_bool(r);
@@ -321,7 +342,8 @@ private:
                        std::size_t data_len,
                        std::size_t expected_payload_len) noexcept {
         return transact(transport_, addr_, opcode,
-                        data, data_len, expected_payload_len, timeout_us_);
+                        data, data_len, expected_payload_len, timeout_us_,
+                        opcode == op::MOVE_ABS_AXIS || opcode == op::MOVE_REL_AXIS);
     }
 
     // Build and write only — no read.
@@ -333,7 +355,7 @@ private:
         if (n == 0) return Transport::Status::InvalidArg;
         // Note: we intentionally do NOT drain_input here. Caller may be
         // pipelining and won't appreciate losing in-flight bytes.
-        return transport_.write_all(req, n);
+        return transport_.write_all(req, n, timeout_us_);
     }
 
     // Pack rpm (2 BE) + acc (1) + counts (4 BE signed) into a 7-byte buffer.
@@ -374,7 +396,9 @@ private:
         Result<bool> out;
         out.t_status     = r.t_status;
         out.parse_status = r.parse_status;
-        out.value        = out.ok() && r.payload_len >= 1 && r.payload[0] == 0x01;
+        if (out.ok() && (r.payload_len != 1 || r.payload[0] > 1))
+            out.parse_status = ParseStatus::InvalidPayload;
+        out.value = out.ok() && r.payload[0] == 1;
         return out;
     }
 

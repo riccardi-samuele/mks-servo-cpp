@@ -309,3 +309,81 @@ TEST_CASE("RawDriver skips a stray MOVE ack frame and parses the real response")
     CHECK(r.value == 4096);
     ::close(p.peer_fd);
 }
+
+TEST_CASE("Invalid response length causes no outgoing bytes") {
+    auto p = make_paired_transport();
+    const auto r = mks_servo::transact(p.transport, 1, 0x31, nullptr, 0, 99, 50000);
+    CHECK(r.t_status == Transport::Status::InvalidArg);
+    std::uint8_t b{};
+    CHECK(::recv(p.peer_fd, &b, 1, MSG_DONTWAIT) < 0);
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Scan has independent byte and time limits and filters slave address") {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        auto p = make_paired_transport();
+        RawDriver d(p.transport, 1, 60000);
+        std::thread peer([&]{
+            (void)read_n(p.peer_fd, 4);
+            if (scenario == 0) {
+                write_all(p.peer_fd, {0xfb, 2, 0x31, 0,0,0,0,0,77,0x7b});
+            } else if (scenario == 1) {
+                std::array<std::uint8_t, mks_servo::MAX_FRAME_SIZE * 16> noise{};
+                mock_write(p.peer_fd, noise.data(), noise.size());
+            } else {
+                write_all(p.peer_fd, {0,0,0,0,0,0,0,0,0,0});
+                ::usleep(40000);
+                write_all(p.peer_fd, {0});
+                ::usleep(40000);
+            }
+            write_all(p.peer_fd, {0xfb, 1, 0x31, 0,0,0,0,0,1,0x2e});
+        });
+        auto r = d.read_encoder_addition();
+        peer.join();
+        if (scenario == 0) {
+            CHECK(r.ok());
+            CHECK(r.value == 1);
+        } else if (scenario == 1) CHECK(r.t_status == Transport::Status::ReadFailed);
+        else CHECK(r.t_status == Transport::Status::ReadTimeout);
+        ::close(p.peer_fd);
+    }
+}
+
+TEST_CASE("A MOVE completion is not the next start ACK") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 100000);
+    std::thread peer([&]{
+        (void)read_n(p.peer_fd, 11);
+        write_all(p.peer_fd, {0xfb,1,0xf5,2,0xf3, 0xfb,1,0xf5,1,0xf2});
+    });
+    const auto r = d.move_absolute_axis(4096, 600, 200);
+    peer.join();
+    CHECK(r.ok());
+    CHECK(r.value);
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Unknown stall indication cannot mean unprotected") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 100000);
+    std::thread peer([&]{
+        (void)read_n(p.peer_fd, 4);
+        write_all(p.peer_fd, {0xfb,1,0x3e,2,0x3c});
+    });
+    const auto r = d.read_protect_status();
+    peer.join();
+    CHECK_FALSE(r.ok());
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Invalid speed and subdivision cannot alias valid wire values") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 1000);
+    CHECK(d.move_speed(4096, 100).t_status == Transport::Status::InvalidArg);
+    CHECK(d.set_subdivision(0).t_status == Transport::Status::InvalidArg);
+    CHECK(d.set_subdivision(257).t_status == Transport::Status::InvalidArg);
+    CHECK(d.move_absolute_axis(0, 3001, 100).t_status == Transport::Status::InvalidArg);
+    std::uint8_t b{};
+    CHECK(::recv(p.peer_fd, &b, 1, MSG_DONTWAIT) < 0);
+    ::close(p.peer_fd);
+}

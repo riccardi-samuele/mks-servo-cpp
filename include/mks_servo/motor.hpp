@@ -110,7 +110,7 @@ public:
     // Auto-clear stall protection on dispatch refusal.
     // If true, Motor::write detects when the firmware refuses a MOVE
     // (ack payload 0x00 — usually because stall protection latched),
-    // issues RELEASE_PROTECTION, and retries the MOVE once. The retry
+    // confirms a stall before clearing protection and retrying once. The retry
     // result is what gets returned to the caller. Off by default so
     // applications make an explicit opt-in to silent recovery.
     bool auto_clear_protection() const noexcept { return auto_clear_protection_; }
@@ -258,9 +258,18 @@ public:
             return out;
         }
         if (!r.value && auto_clear_protection_) {
-            // Firmware refused — likely stall protection latched. Try to
-            // recover by clearing the latch and re-issuing the MOVE.
-            (void)raw_.release_protection();
+            // A refusal alone does not establish a stall. Never reissue a
+            // motion command after ambiguous feedback or a failed release.
+            const auto stall = raw_.read_protect_status();
+            if (!stall.ok() || !stall.value) {
+                out.status = !stall.ok() ? io_error(stall) : MotorStatusEx::NotEnabled;
+                return out;
+            }
+            const auto released = raw_.release_protection();
+            if (!released.ok() || !released.value) {
+                out.status = !released.ok() ? io_error(released) : MotorStatusEx::NotEnabled;
+                return out;
+            }
             sleep_us(200'000);
             r = raw_.move_absolute_axis(firmware_target, rpm, mp.acc);
             if (!r.ok()) {
@@ -544,6 +553,12 @@ public:
     }
 
 private:
+    template<class T>
+    static MotorStatusEx io_error(const Result<T>& r) noexcept {
+        return r.t_status == Transport::Status::OK
+            ? MotorStatusEx::ParseError : MotorStatusEx::TransportError;
+    }
+
     static std::uint64_t monotonic_us() noexcept {
         struct timespec ts;
         ::clock_gettime(CLOCK_MONOTONIC, &ts);
