@@ -8,15 +8,16 @@ project(mks_servo
 )
 
 # ─── options ─────────────────────────────────────────────────────────
-option(MKS_SERVO_BUILD_TESTS    "Build the unit tests"        ON)
-option(MKS_SERVO_BUILD_EXAMPLES "Build example programs"      ON)
-option(MKS_SERVO_WERROR         "Treat warnings as errors"    OFF)
-
-# When consumed as a subdirectory (FetchContent / add_subdirectory),
-# disable tests by default — only the top-level project should build them.
-if(NOT PROJECT_IS_TOP_LEVEL)
-    set(MKS_SERVO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+# PROJECT_IS_TOP_LEVEL requires CMake 3.21. Keep the 3.16 baseline
+# and let a parent project explicitly opt in without forcing its cache.
+set(_mks_standalone OFF)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_mks_standalone ON)
 endif()
+option(MKS_SERVO_BUILD_TESTS    "Build the unit tests"   ${_mks_standalone})
+option(MKS_SERVO_BUILD_EXAMPLES "Build example programs" ${_mks_standalone})
+option(MKS_SERVO_WERROR         "Treat warnings as errors" OFF)
+unset(_mks_standalone)
 
 # ─── the library: header-only INTERFACE target ───────────────────────
 add_library(mks_servo INTERFACE)
@@ -28,6 +29,8 @@ target_include_directories(mks_servo INTERFACE
 )
 
 target_compile_features(mks_servo INTERFACE cxx_std_17)
+find_package(Threads REQUIRED)
+target_link_libraries(mks_servo INTERFACE Threads::Threads)
 
 # ─── tests ───────────────────────────────────────────────────────────
 if(MKS_SERVO_BUILD_TESTS)

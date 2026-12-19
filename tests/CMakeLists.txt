@@ -5,14 +5,14 @@ FetchContent_Declare(
     GIT_TAG        v2.4.11
     GIT_SHALLOW    TRUE
 )
-# doctest v2.4.11 still uses `cmake_minimum_required(VERSION 2.x)` which
-# CMake 4.x refuses to evaluate. This cache variable downgrades the policy
-# version that the fetched project sees, without changing our own minimum.
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
-FetchContent_MakeAvailable(doctest)
-unset(CMAKE_POLICY_VERSION_MINIMUM CACHE)
-
-find_package(Threads REQUIRED)
+# Scope the compatibility setting to doctest and preserve parent options.
+function(mks_servo_fetch_doctest)
+    if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+        set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+    endif()
+    FetchContent_MakeAvailable(doctest)
+endfunction()
+mks_servo_fetch_doctest()
 
 # Strict warnings for our own code only.
 function(mks_servo_strict tgt)
