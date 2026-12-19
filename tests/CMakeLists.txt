@@ -79,5 +79,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_scheduler_mock PRIVATE DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN)
     mks_servo_strict(test_scheduler_mock)
     add_test(NAME test_scheduler_mock COMMAND test_scheduler_mock)
-    set_tests_properties(test_scheduler_mock PROPERTIES TIMEOUT 20)
+    set_tests_properties(test_scheduler_mock test_transport_compile test_raw_driver_mock
+                         test_motor test_motor_group PROPERTIES TIMEOUT 20)
 endif()

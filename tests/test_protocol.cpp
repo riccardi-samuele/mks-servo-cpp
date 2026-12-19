@@ -164,3 +164,13 @@ TEST_CASE("round-trip: build then parse yields the same fields") {
     REQUIRE(f.payload_len == 4);
     CHECK(bytes_eq(f.payload, 4, {0xDE, 0xAD, 0xBE, 0xEF}));
 }
+
+TEST_CASE("Frame helpers reject invalid memory ranges before touching output") {
+    std::uint8_t out[8]{};
+    const std::uint8_t data[]{1};
+    CHECK(build_frame(nullptr, 8, 1, 0x31, nullptr, 0) == 0);
+    CHECK(build_frame(out, 8, 1, 0x31, nullptr, 1) == 0);
+    CHECK(build_frame(out, 8, 1, 0x31, data, SIZE_MAX) == 0);
+    CHECK(out[0] == 0);
+    CHECK(parse_frame(nullptr, 8).status == ParseStatus::TooShort);
+}

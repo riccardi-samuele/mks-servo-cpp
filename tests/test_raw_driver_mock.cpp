@@ -387,3 +387,45 @@ TEST_CASE("Invalid speed and subdivision cannot alias valid wire values") {
     CHECK(::recv(p.peer_fd, &b, 1, MSG_DONTWAIT) < 0);
     ::close(p.peer_fd);
 }
+
+TEST_CASE("Split encoder frames survive a corrupt frame and an embedded header byte") {
+    for (std::size_t split = 1; split < 10; ++split) {
+        auto p = make_paired_transport();
+        RawDriver d(p.transport, 1, 100000);
+        std::thread peer([&]{
+            (void)read_n(p.peer_fd, 4);
+            std::uint8_t frame[]{0xfb,1,0x31,0,0,0,0,0xfb,7,0};
+            const auto sum = mks_servo::checksum8(frame, 9);
+            frame[9] = static_cast<std::uint8_t>(sum + 1);
+            mock_write(p.peer_fd, frame, 10);
+            frame[9] = sum;
+            mock_write(p.peer_fd, frame, split);
+            ::usleep(1000);
+            mock_write(p.peer_fd, frame + split, 10 - split);
+        });
+        auto r = d.read_encoder_addition();
+        peer.join();
+        CHECK(r.ok());
+        CHECK(r.value == 0xfb07);
+        ::close(p.peer_fd);
+    }
+}
+
+TEST_CASE("Limit switch and synchronous receipt are not positive start ACKs") {
+    for (std::uint8_t event : std::array<std::uint8_t, 2>{3, 5}) {
+        auto p = make_paired_transport();
+        RawDriver d(p.transport, 1, 100000);
+        std::thread peer([&]{
+            (void)read_n(p.peer_fd, 11);
+            std::uint8_t frame[]{0xfb,1,0xf4,event,0};
+            frame[4] = mks_servo::checksum8(frame, 4);
+            mock_write(p.peer_fd, frame, 5);
+        });
+        auto r = d.move_relative_axis(4096, 300, 100);
+        peer.join();
+        CHECK_FALSE(r.ok());
+        CHECK_FALSE(r.value);
+        CHECK(r.parse_status == mks_servo::ParseStatus::InvalidPayload);
+        ::close(p.peer_fd);
+    }
+}
