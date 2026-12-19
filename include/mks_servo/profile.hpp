@@ -77,7 +77,7 @@ struct Profile {
 // software side — does NOT call SET_ZERO_POINT). Useful at startup when
 // you've just constructed a Motor and want to load its profile.
 //
-// To also push mode / microsteps / current / hold_current to the firmware
+// To also push mode / microsteps / current to the firmware
 // flash, call apply_profile_to_firmware separately — those are flash
 // writes with the usual 200 ms settle penalties and are intentionally
 // not bundled into a single call.
@@ -99,8 +99,7 @@ inline void apply_profile_to_motor(const Profile& p, Motor& m) noexcept {
     m.set_origin_offset_counts(p.origin.encoder_offset_counts);
 }
 
-// Push the firmware-side config fields (mode / microsteps / current /
-// hold_current) to the driver. Each is a flash write; the firmware
+// Push the firmware-side config fields (mode / microsteps / current) to the driver. Each is a flash write; the firmware
 // reports back via the standard ack mechanism. Returns the first
 // non-OK result, or an all-OK Result.
 //
@@ -110,6 +109,10 @@ inline void apply_profile_to_motor(const Profile& p, Motor& m) noexcept {
 // call raw.restart() yourself after.
 inline Result<bool> apply_profile_to_firmware(const Profile& p,
                                               RawDriver& raw) noexcept {
+    // Validate the entire requested batch before the first flash write.
+    if (p.config.mode > WorkMode::SR_vFOC || !p.config.microsteps ||
+        p.config.microsteps > 256 || p.config.work_current_ma > p.current_limits.max_ma)
+        return {false, mks_servo::Transport::Status::InvalidArg};
     Result<bool> r;
     r.value = true;
 

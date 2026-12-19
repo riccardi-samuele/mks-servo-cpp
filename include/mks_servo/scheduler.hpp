@@ -315,12 +315,16 @@ public:
         int ok = 0;
         for (int i = 0; i < samples; ++i) {
             auto e0 = raw.read_encoder_addition();
-            if (!e0.ok()) continue;
-            const std::int32_t delta = 4096 * ((i % 2) ? -1 : +1);
-            const std::int64_t target = e0.value + delta;
+            if (!e0.ok()) return 0;
+            const auto angle = ((i % 2) ? -90.0 : 90.0) / m.mechanical().gear_ratio;
+            const auto plan = m.prepare_relative(angle, e0.value, {rpm, acc});
+            if (plan.status != MotorStatusEx::OK || plan.value.params.rpm != rpm ||
+                plan.value.wire_counts != ((i % 2) ? -4096 : 4096)) return 0;
+            const auto delta = plan.value.wire_counts;
+            const auto target = plan.value.encoder_target;
             const std::uint64_t t0 = now_us();
             auto disp = raw.move_relative_axis(delta, rpm, acc);
-            if (!disp.ok() || !disp.value) continue;
+            if (!disp.ok() || !disp.value) return 0;
             const std::uint64_t deadline = t0 + 2'000'000ull;
             bool reached = false;
             while (now_us() < deadline) {
@@ -332,7 +336,9 @@ public:
             }
             const std::uint64_t t1 = now_us();
             raw.transport_drain_settle(15);
-            if (reached) { sum += (double)(t1 - t0) / 1000.0; ++ok; }
+            if (!reached) return 0;
+            sum += static_cast<double>(t1 - t0) / 1000.0;
+            ++ok;
             // brief inter-probe rest so the firmware late-ack doesn't
             // leak into the next probe
             sleep_us(80'000);

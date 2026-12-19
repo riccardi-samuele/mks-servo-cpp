@@ -1,33 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 mks-servo-cpp contributors
 //
-// Envelope + auto_calibrate: discover the safe-fast operating point of
-// this motor + supply + load combination at startup, so user code can
-// just write `m.write(angle)` instead of guessing rpm/acc parameters.
-//
-// Philosophy: the lib should be a toy that finds its own limits. The
-// envelope captures the four numbers that matter for picking
-// MoveParams: max steady RPM, a working recommended RPM, a working
-// recommended acceleration, and the measured 90° time at those params.
-// Plus comms-latency and a 10-move mini-soak result for confidence.
-//
-// Cost: ~3 seconds. Motor will rotate up to ~3 full revolutions during
-// the max-RPM probe — make sure the load can take it. Doesn't write to
-// flash; safe to call repeatedly.
-//
-// Typical usage:
-//   Motor m(raw);
-//   raw.enable(true);
-//   m.set_origin();
-//   auto env = auto_calibrate(m);
-//   if (env.valid) {
-//       // use env.recommended_rpm / env.recommended_acc going forward
-//       m.write(90, MoveParams{env.recommended_rpm, env.recommended_acc});
-//   }
-//
-// Persist `env` to disk (it's plain-old-data) for instant reuse on
-// next startup; recharacterise when the setup (load / supply / motor)
-// changes.
+// Operating-point measurements for a specific motor, supply and load.
+// Requires unrestricted shaft travel. Velocity probes may run for
+// hundreds of turns. An I/O error can leave the drive moving.
+// A cache hit verifies communication only. Use separate files for
+// different hardware and discard cached data when the setup changes.
 
 #ifndef MKS_SERVO_ENVELOPE_HPP
 #define MKS_SERVO_ENVELOPE_HPP
@@ -38,7 +16,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <vector>
+#include <array>
+#include <cstdlib>
+#include <memory>
+#include <new>
+#include <unistd.h>
 
 #include "mks_servo/motor.hpp"
 #include "mks_servo/raw_driver.hpp"
@@ -46,10 +28,7 @@
 namespace mks_servo {
 
 struct Envelope {
-    // Validity: true iff the calibration ran end-to-end and the motor
-    // accepted at least the safe-conservative params (rpm=1000 acc=150).
-    // false means either the motor didn't respond or it stalls even at
-    // gentle params — caller should treat the recommendation as untrusted.
+    // True only for a complete measurement and ten successful moves.
     bool           valid                = false;
 
     // Comms
@@ -57,11 +36,10 @@ struct Envelope {
     double         comms_latency_us_p99 = 0;
 
     // Steady-state speed envelope (firmware-limited at given VIN/current)
-    std::uint16_t  max_steady_rpm       = 0;   // cmd RPM at which real RPM saturates
+    std::uint16_t  max_steady_rpm       = 0;   // highest measured plateau
 
     // Recommended operating point: the most aggressive {rpm, acc} that
     // passed the mini-soak (10 alternating 90° moves, all successful).
-    // Falls back to safer values if the aggressive tier had failures.
     std::uint16_t  recommended_rpm      = 0;
     std::uint8_t   recommended_acc      = 0;
 
@@ -96,7 +74,7 @@ inline void ec_sleep_ms(int ms) noexcept {
     ::nanosleep(&ts, nullptr);
 }
 
-// One 90° relative move with motion-only timing + overshoot snapshot.
+// One 90° relative move with motion-only timing + sampled overshoot.
 // Frame-agnostic by going through move_relative_axis (no abs-frame
 // dependency on prior MOVE_SPEED state).
 struct EcMove90 {
@@ -111,19 +89,22 @@ inline EcMove90 ec_do_90deg(Motor& m, int dir, MoveParams mp,
     auto& raw = m.raw();
     auto e0 = raw.read_encoder_addition();
     if (!e0.ok()) return r;
-    constexpr std::int32_t QTR = 4096;  // 16384/4
-    const std::int32_t delta = QTR * dir;
-    const std::int64_t target = e0.value + delta;
+    if (dir != -1 && dir != 1) return r;
+    const auto plan = m.prepare_relative(90.0 * dir / m.mechanical().gear_ratio, e0.value, mp);
+    if (plan.status != MotorStatusEx::OK || plan.value.params.rpm != mp.rpm ||
+        plan.value.wire_counts != dir * 4096) return r;
+    const auto delta = plan.value.wire_counts;
+    const auto target = plan.value.encoder_target;
 
     const std::uint64_t t0 = ec_now_us();
     auto disp = raw.move_relative_axis(delta, mp.rpm, mp.acc);
     if (!disp.ok() || !disp.value) return r;
 
-    const std::uint64_t deadline = ec_now_us() + timeout_us;
+    const auto deadline = deadline_after(timeout_us);
     bool reached = false;
     while (ec_now_us() < deadline) {
-        auto e = raw.read_encoder_addition();
-        if (!e.ok()) return r;
+        auto e = raw.read_encoder_addition(remaining_us(deadline));
+        if (!e.ok() || !remaining_us(deadline)) return r;
         const std::int64_t diff  = e.value - target;
         const std::int64_t adiff = diff < 0 ? -diff : diff;
         if (adiff <= tol_counts) { reached = true; break; }
@@ -131,11 +112,15 @@ inline EcMove90 ec_do_90deg(Motor& m, int dir, MoveParams mp,
     const std::uint64_t t1 = ec_now_us();
     if (!reached) return r;
 
-    auto imm = raw.read_encoder_addition();
-    if (imm.ok()) {
-        r.overshoot_counts = static_cast<double>(imm.value - target)
-                           * static_cast<double>(dir);
-    }
+    // Sample for 15 ms after entering tolerance. This is an observed
+    // maximum, with temporal resolution limited by bus latency.
+    const auto until = deadline_after(15'000);
+    do {
+        const auto e = raw.read_encoder_addition();
+        if (!e.ok()) return r;
+        r.overshoot_counts = std::max(r.overshoot_counts,
+                                       static_cast<double>(e.value - target) * dir);
+    } while (remaining_us(until));
     raw.transport_drain_settle(15);
 
     r.ok           = true;
@@ -149,16 +134,21 @@ inline double ec_measure_rpm_plateau(RawDriver& raw, std::uint16_t cmd_rpm,
                                      std::uint8_t acc = 255,
                                      int window_ms = 250,
                                      int max_windows = 10) {
+    if (!cmd_rpm || cmd_rpm > 3000 || window_ms <= 0 || max_windows < 3) return -1;
     auto mv = raw.move_speed(cmd_rpm, acc, Direction::CW);
-    if (!mv.ok() || !mv.value) return -1;
+    if (!mv.ok() || !mv.value) {
+        (void)raw.stop_speed_and_wait(acc);
+        return -1;
+    }
 
     auto sample = [&]() -> double {
         auto a = raw.read_encoder_addition();
+        if (!a.ok()) return -1;
         const std::uint64_t t0 = ec_now_us();
         ec_sleep_ms(window_ms);
         auto b = raw.read_encoder_addition();
         const std::uint64_t t1 = ec_now_us();
-        if (!a.ok() || !b.ok()) return -1;
+        if (!b.ok() || t1 <= t0) return -1;
         double dc = static_cast<double>(b.value - a.value);
         if (dc < 0) dc = -dc;
         return (dc / 16384.0) / (static_cast<double>(t1 - t0) / 1e6) * 60.0;
@@ -179,7 +169,7 @@ inline double ec_measure_rpm_plateau(RawDriver& raw, std::uint16_t cmd_rpm,
         prev2 = prev;
         prev  = r;
     }
-    raw.move_speed(0, acc, Direction::CW);
+    if (!raw.stop_speed_and_wait(acc)) return -1;
     ec_sleep_ms(500);
     raw.transport_drain_settle(15);
     return plateau;
@@ -187,37 +177,24 @@ inline double ec_measure_rpm_plateau(RawDriver& raw, std::uint16_t cmd_rpm,
 
 }  // namespace detail
 
-// auto_calibrate: ~3 second characterisation, picks the best params
-// that pass a 10-move mini-soak.
-//
-// Assumes:
-//   - Motor is enabled (raw.enable(true) called by caller)
-//   - The shaft can rotate freely (or under a load that tolerates the
-//     candidate move params)
-//
-// Side effects:
-//   - Performs ~10 relative quarter-turn moves at various param sets
-//   - Performs one MOVE_SPEED probe for ~2.5s rotating ~50-100 revs
-//   - Returns motor to enabled, idle state; motor will not be at any
-//     specific position (use set_origin afterwards if needed)
-//
-// The function is noexcept; on any unrecoverable failure (transport
-// error, persistent firmware refusal) it returns Envelope{valid=false}.
+// Enabled motor, unrestricted travel. Performs alternating relative
+// quarter turns and up to two continuous velocity tests (2400/3000 rpm).
+// Each test takes up to ten 250 ms sample windows plus communication
+// and deceleration. Failure gives no assurance of physical standstill.
 inline Envelope auto_calibrate(Motor& m) noexcept {
     Envelope env;
+    if (m.position_limits().enabled || !m.origin_known() ||
+        (m.speed_limits().enabled && m.speed_limits().max_rpm < 3000)) return env;
     auto& raw = m.raw();
 
     // ── Step 1: comms latency (100 samples) ───────────────────────────
     {
-        std::vector<double> us;
-        us.reserve(100);
-        for (int i = 0; i < 100; ++i) {
-            const std::uint64_t t0 = detail::ec_now_us();
-            auto e = raw.read_encoder_addition();
-            const std::uint64_t t1 = detail::ec_now_us();
-            if (e.ok()) us.push_back(static_cast<double>(t1 - t0));
+        std::array<double, 100> us{};
+        for (auto& sample : us) {
+            const auto t0 = detail::ec_now_us();
+            if (!raw.read_encoder_addition().ok()) return env;
+            sample = static_cast<double>(detail::ec_now_us() - t0);
         }
-        if (us.empty()) return env;  // motor not responding
         std::sort(us.begin(), us.end());
         env.comms_latency_us_p50 = us[us.size() / 2];
         env.comms_latency_us_p99 = us[std::min(us.size() * 99 / 100, us.size() - 1)];
@@ -225,7 +202,7 @@ inline Envelope auto_calibrate(Motor& m) noexcept {
 
     // ── Step 2: try param tiers, from aggressive down to safe ────────
     // Find the highest tier that passes a tiny pre-soak (4 alternating
-    // 90° moves all ok with sigma < 1ms).
+    // 90° moves all ok with relative sigma <= 5%).
     struct Tier { std::uint16_t rpm; std::uint8_t acc; };
     static constexpr Tier TIERS[] = {
         {2000, 255},  // aggressive (40-41ms at 24V)
@@ -238,25 +215,19 @@ inline Envelope auto_calibrate(Motor& m) noexcept {
     Tier picked{0, 0};
     double picked_t_mean = 0, picked_t_sigma = 0, picked_overshoot = 0;
     for (const Tier& tier : TIERS) {
-        std::vector<double> times;
-        std::vector<double> overshoots;
-        int ok_count = 0;
-        for (int i = 0; i < 4; ++i) {
-            auto r = detail::ec_do_90deg(m, (i % 2 ? -1 : +1),
-                                         MoveParams{tier.rpm, tier.acc});
-            if (r.ok) {
-                times.push_back(r.t_window_ms);
-                overshoots.push_back(r.overshoot_counts);
-                ++ok_count;
-            }
+        std::array<double, 4> times{}, overshoots{};
+        for (std::size_t i = 0; i < times.size(); ++i) {
+            auto r = detail::ec_do_90deg(m, (i % 2 ? -1 : +1), {tier.rpm, tier.acc});
+            if (!r.ok) return env;
+            times[i] = r.t_window_ms;
+            overshoots[i] = r.overshoot_counts;
             detail::ec_sleep_ms(80);
         }
-        if (ok_count < 4) continue;
         double sum = 0; for (double x : times) sum += x;
         const double mean = sum / static_cast<double>(times.size());
         double var = 0; for (double x : times) var += (x - mean) * (x - mean);
         const double sigma = std::sqrt(var / static_cast<double>(times.size()));
-        if (sigma / mean > 0.05) continue;  // too noisy at this tier
+        if (mean <= 0 || sigma / mean > 0.05) continue;  // too noisy at this tier
 
         // Tier is good. Record and break.
         picked = tier;
@@ -269,8 +240,6 @@ inline Envelope auto_calibrate(Motor& m) noexcept {
     }
     if (picked.rpm == 0) return env;  // no tier worked
 
-    env.recommended_rpm     = picked.rpm;
-    env.recommended_acc     = picked.acc;
     env.t_90deg_ms_mean     = picked_t_mean;
     env.t_90deg_ms_sigma    = picked_t_sigma;
     constexpr double COUNTS_TO_DEG = 360.0 / 16384.0;
@@ -282,163 +251,113 @@ inline Envelope auto_calibrate(Motor& m) noexcept {
     // the motor isn't yet saturated → try higher (cmd=3000).
     {
         double r = detail::ec_measure_rpm_plateau(raw, 2400);
-        if (r > 0) {
-            env.max_steady_rpm = static_cast<std::uint16_t>(r);
-            if (r > 2300) {
-                // Not saturated; try one step higher.
-                double r2 = detail::ec_measure_rpm_plateau(raw, 3000);
-                if (r2 > 0 && r2 > r) env.max_steady_rpm = static_cast<std::uint16_t>(r2);
-            }
+        if (!std::isfinite(r) || r < 1 || r > UINT16_MAX) return env;
+        if (r > 2300) {
+            const double higher = detail::ec_measure_rpm_plateau(raw, 3000);
+            if (!std::isfinite(higher) || higher < 1 || higher > UINT16_MAX) return env;
+            r = std::max(r, higher);
         }
+        env.max_steady_rpm = static_cast<std::uint16_t>(r);
     }
 
-    // ── Step 4: mini-soak at recommended params (10 alternating moves) ─
-    {
-        env.soak_n = 10;
-        for (int i = 0; i < env.soak_n; ++i) {
-            auto r = detail::ec_do_90deg(m, (i % 2 ? -1 : +1),
-                                         MoveParams{env.recommended_rpm,
-                                                    env.recommended_acc});
-            if (r.ok) ++env.soak_successes;
-            detail::ec_sleep_ms(80);
-        }
+    env.soak_n = 10;
+    for (int i = 0; i < env.soak_n; ++i) {
+        const auto r = detail::ec_do_90deg(m, i % 2 ? -1 : 1, {picked.rpm, picked.acc});
+        if (!r.ok) return env;
+        ++env.soak_successes;
+        detail::ec_sleep_ms(80);
     }
-
-    // ── Clean up: clear any latched stall protection from aggressive
-    // testing, drain the bus, and give the closed-loop time to fully
-    // settle before handing back to the caller. This keeps the motor in
-    // a known-good state so the first user m.write after auto_calibrate
-    // doesn't trip on a lingering ack or a still-oscillating rotor.
-    (void)raw.release_protection();
-    raw.transport_drain_settle(15);
-    detail::ec_sleep_ms(200);
-    // If mini-soak passed at <80% success, drop one tier and re-record
-    // the recommendation as the safer one (don't re-soak — keep cost
-    // bounded to one extra ~3s call if caller wants more confidence).
-    if (env.soak_successes * 10 < env.soak_n * 8) {
-        // Find current tier's index and step down one
-        for (std::size_t i = 0; i + 1 < sizeof(TIERS)/sizeof(TIERS[0]); ++i) {
-            if (TIERS[i].rpm == env.recommended_rpm
-             && TIERS[i].acc == env.recommended_acc) {
-                env.recommended_rpm = TIERS[i + 1].rpm;
-                env.recommended_acc = TIERS[i + 1].acc;
-                break;
-            }
-        }
-    }
-
+    env.recommended_rpm = picked.rpm;
+    env.recommended_acc = picked.acc;
     env.valid = true;
     return env;
 }
 
 // ─── persistence ────────────────────────────────────────────────────
 //
-// Binary, fixed-layout format — no JSON parser, no version drift
-// games. The Envelope struct itself is POD, so we just write the
-// magic + version + sizeof + raw bytes.
-//
-// Why binary: the file is a CACHE, not a config. Users don't edit it
-// by hand; the lib writes and reads it. Plain bytes mean
-// load_envelope can validate the file in 4 ifs, no parser.
-
+// Local cache, native byte order. V2 stores explicit numeric fields
+// without the padding or bool representation of a C++ object.
 constexpr std::uint32_t ENVELOPE_MAGIC   = 0x4D4B4543;  // "MKEC" little-endian
-constexpr std::uint32_t ENVELOPE_VERSION = 1;
+constexpr std::uint32_t ENVELOPE_VERSION = 2;
 
 struct EnvelopeFileHeader {
     std::uint32_t magic;
     std::uint32_t version;
-    std::uint32_t struct_bytes;  // sizeof(Envelope) at write time
+    std::uint32_t struct_bytes;  // payload bytes
     std::uint32_t reserved;
 };
 
-// Write `env` to `path` in binary form. Returns true on success.
-// Overwrites the file if it exists. Safe to call with any Envelope
-// (including {valid=false}) — the caller decides whether persisting
-// a bad result is useful.
-inline bool save_envelope(const Envelope& env, const char* path) noexcept {
-    std::FILE* f = std::fopen(path, "wb");
-    if (!f) return false;
-    EnvelopeFileHeader h{
-        ENVELOPE_MAGIC,
-        ENVELOPE_VERSION,
-        static_cast<std::uint32_t>(sizeof(Envelope)),
-        0,
-    };
-    bool ok = std::fwrite(&h, sizeof(h), 1, f) == 1
-           && std::fwrite(&env, sizeof(env), 1, f) == 1;
-    std::fclose(f);
-    return ok;
+namespace detail {
+using EnvelopeFields = std::array<double, 10>;
+
+inline bool valid_fields(const EnvelopeFields& v) noexcept {
+    for (const auto x : v) if (!std::isfinite(x) || x < 0) return false;
+    return v[0] <= v[1] && v[1] > 0 && v[2] >= 1 && v[2] <= UINT16_MAX &&
+           v[3] >= 1 && v[3] <= 3000 && v[4] <= 255 && v[5] > 0 &&
+           v[6] <= 0.05 * v[5] && v[8] == 10 && v[9] == 10 &&
+           v[2] == std::floor(v[2]) && v[3] == std::floor(v[3]) && v[4] == std::floor(v[4]);
+}
+}  // namespace detail
+
+inline bool save_envelope(const Envelope& e, const char* path) noexcept {
+    if (!e.valid || !path || !*path) return false;
+    const detail::EnvelopeFields fields{
+        e.comms_latency_us_p50, e.comms_latency_us_p99, double(e.max_steady_rpm),
+        double(e.recommended_rpm), double(e.recommended_acc), e.t_90deg_ms_mean,
+        e.t_90deg_ms_sigma, e.overshoot_peak_deg, double(e.soak_n), double(e.soak_successes)};
+    if (!detail::valid_fields(fields)) return false;
+    const EnvelopeFileHeader h{ENVELOPE_MAGIC, ENVELOPE_VERSION, sizeof(fields), 0};
+    const auto len = std::strlen(path) + sizeof(".XXXXXX");
+    std::unique_ptr<char[]> tmp(new (std::nothrow) char[len]);
+    if (!tmp) return false;
+    std::snprintf(tmp.get(), len, "%s.XXXXXX", path);
+    const int fd = ::mkstemp(tmp.get());
+    if (fd < 0) return false;
+    std::FILE* f = ::fdopen(fd, "wb");
+    bool ok = false;
+    if (f) {
+        ok = std::fwrite(&h, sizeof(h), 1, f) == 1 &&
+             std::fwrite(fields.data(), sizeof(fields), 1, f) == 1;
+        if (std::fclose(f) != 0) ok = false;
+    } else ::close(fd);
+    if (ok && std::rename(tmp.get(), path) == 0) return true;
+    std::remove(tmp.get());
+    return false;
 }
 
-// Load an Envelope previously written by save_envelope. Returns
-// Envelope{valid=false} on any failure (missing file, wrong magic,
-// version mismatch, size mismatch, short read). The caller should
-// re-run auto_calibrate in that case.
 inline Envelope load_envelope(const char* path) noexcept {
-    Envelope env;
+    if (!path) return {};
     std::FILE* f = std::fopen(path, "rb");
-    if (!f) return env;
+    if (!f) return {};
     EnvelopeFileHeader h{};
-    if (std::fread(&h, sizeof(h), 1, f) != 1) { std::fclose(f); return env; }
-    if (h.magic        != ENVELOPE_MAGIC)        { std::fclose(f); return env; }
-    if (h.version      != ENVELOPE_VERSION)      { std::fclose(f); return env; }
-    if (h.struct_bytes != sizeof(Envelope))      { std::fclose(f); return env; }
-    if (std::fread(&env, sizeof(env), 1, f) != 1) {
-        // Partial read — re-default-init to be safe and mark invalid.
-        env = Envelope{};
-        std::fclose(f);
-        return env;
-    }
-    std::fclose(f);
-    return env;
+    detail::EnvelopeFields v{};
+    const bool ok = std::fread(&h, sizeof(h), 1, f) == 1 &&
+        h.magic == ENVELOPE_MAGIC && h.version == ENVELOPE_VERSION &&
+        h.struct_bytes == sizeof(v) && h.reserved == 0 &&
+        std::fread(v.data(), sizeof(v), 1, f) == 1 &&
+        std::fgetc(f) == EOF && !std::ferror(f);
+    if (std::fclose(f) != 0 || !ok || !detail::valid_fields(v)) return {};
+    return {true, v[0], v[1], static_cast<std::uint16_t>(v[2]),
+            static_cast<std::uint16_t>(v[3]), static_cast<std::uint8_t>(v[4]),
+            v[5], v[6], v[7], 10, 10};
 }
 
-// Cache-friendly helper: load envelope from `path` and run a quick
-// sanity probe to confirm the motor is still reachable. If yes, return
-// the cached envelope (instant, ~50 ms). Otherwise run a full
-// auto_calibrate, save the result, and return it.
-//
-// Validation: ONLY comms latency, not motion. A MOVE_SPEED-based
-// recalibration probe would rotate the motor for several seconds (a
-// non-instant cache that no one wants), AND leave the firmware in a
-// state where SET_ZERO_POINT misbehaves immediately after — every
-// downstream m.write would have a small window of unreliable behavior.
-// If your setup (load, supply, motor) changes between runs, the new
-// behavior will show up as overshoot or stalls; force a fresh
-// calibration by calling auto_calibrate(m) directly (or remove the
-// cache file).
-//
-// Returns Envelope{valid=false} only if both load AND fresh
-// auto_calibrate fail.
-inline Envelope auto_calibrate_cached(Motor& m, const char* path) noexcept {
-    Envelope cached = load_envelope(path);
+// A cache miss is read-only unless the caller explicitly allows motion.
+// Latency alone cannot identify the motor, firmware, supply or load.
+inline Envelope auto_calibrate_cached(Motor& m, const char* path,
+                                      bool allow_motion = false) noexcept {
+    const auto cached = load_envelope(path);
     if (cached.valid) {
-        auto& raw = m.raw();
-        // Cheap comms-only validation. ~50ms total.
-        std::vector<double> us;
-        us.reserve(50);
+        double worst = 0;
         for (int i = 0; i < 50; ++i) {
-            const std::uint64_t t0 = detail::ec_now_us();
-            auto e = raw.read_encoder_addition();
-            const std::uint64_t t1 = detail::ec_now_us();
-            if (e.ok()) us.push_back(static_cast<double>(t1 - t0));
+            const auto t0 = detail::ec_now_us();
+            if (!m.raw().read_encoder_addition().ok()) return {};
+            worst = std::max(worst, static_cast<double>(detail::ec_now_us() - t0));
         }
-        if (us.empty()) {
-            // Motor unreachable now; cached data is useless either way.
-            cached.valid = false;
-            return cached;
-        }
-        std::sort(us.begin(), us.end());
-        const double p99_now = us[us.size() * 99 / 100];
-        const bool comms_ok = p99_now < 1.5 * cached.comms_latency_us_p99;
-
-        if (comms_ok) {
-            return cached;  // cache hit — instant
-        }
+        if (worst < 1.5 * cached.comms_latency_us_p99) return cached;
     }
-
-    // Cache miss / stale / first run: full calibration.
-    Envelope fresh = auto_calibrate(m);
+    if (!allow_motion) return {};
+    const auto fresh = auto_calibrate(m);
     if (fresh.valid) (void)save_envelope(fresh, path);
     return fresh;
 }

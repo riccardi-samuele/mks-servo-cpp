@@ -53,7 +53,7 @@ static std::string tmp_envelope_path(const char* suffix) {
     char buf[L_tmpnam + 32];
     std::strncpy(buf, "/tmp/mks_env_test_XXXXXX", sizeof(buf));
     int fd = ::mkstemp(buf);
-    if (fd >= 0) ::close(fd);
+    if (fd >= 0) { ::close(fd); std::remove(buf); }
     std::string s = buf;
     s += "_";
     s += suffix;
@@ -72,7 +72,7 @@ TEST_CASE("envelope.hpp: save_envelope / load_envelope roundtrip") {
     e_in.t_90deg_ms_sigma     = 0.45;
     e_in.overshoot_peak_deg   = 2.04;
     e_in.soak_n               = 10;
-    e_in.soak_successes       = 9;
+    e_in.soak_successes       = 10;
 
     const std::string path = tmp_envelope_path("roundtrip");
     REQUIRE(save_envelope(e_in, path.c_str()));
@@ -88,7 +88,7 @@ TEST_CASE("envelope.hpp: save_envelope / load_envelope roundtrip") {
     CHECK(e_out.t_90deg_ms_sigma     == doctest::Approx(0.45));
     CHECK(e_out.overshoot_peak_deg   == doctest::Approx(2.04));
     CHECK(e_out.soak_n               == 10);
-    CHECK(e_out.soak_successes       == 9);
+    CHECK(e_out.soak_successes       == 10);
 
     std::remove(path.c_str());
 }
@@ -143,5 +143,25 @@ TEST_CASE("envelope.hpp: load_envelope rejects size mismatch") {
 
     Envelope out = load_envelope(path.c_str());
     CHECK_FALSE(out.valid);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("Envelope cache rejects incomplete soak and nonfinite timing") {
+    const auto path = tmp_envelope_path("invalid");
+    Envelope e{};
+    e.valid = true;
+    e.recommended_rpm = 600;
+    e.recommended_acc = 128;
+    e.max_steady_rpm = 500;
+    e.comms_latency_us_p50 = 900;
+    e.comms_latency_us_p99 = 950;
+    e.t_90deg_ms_mean = 50;
+    e.soak_n = 10;
+    e.soak_successes = 7;
+    CHECK_FALSE(save_envelope(e, path.c_str()));
+    e.soak_successes = 10;
+    e.t_90deg_ms_mean = NAN;
+    CHECK_FALSE(save_envelope(e, path.c_str()));
+    CHECK_FALSE(load_envelope(path.c_str()).valid);
     std::remove(path.c_str());
 }

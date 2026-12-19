@@ -35,6 +35,7 @@
 #ifndef MKS_SERVO_CHARACTERIZE_HPP
 #define MKS_SERVO_CHARACTERIZE_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <ctime>
@@ -74,7 +75,7 @@ struct P5Result {
 struct S2Result {
     std::uint16_t              target_rpm        = 0;
     std::vector<std::uint8_t>  accs;
-    // -1 means: never reached 95% within samples_per_acc.
+    // -1 means the run failed, was skipped or never reached 95%.
     std::vector<double>        time_to_target_ms;
     std::uint16_t              max_observed_rpm  = 0;
     bool                       ok                = false;
@@ -99,6 +100,7 @@ public:
         P1Result res;
         res.target_deg = target_deg;
         res.iterations = iterations;
+        if (!iterations || !exact_target(target_deg, {rpm, acc})) return res;
         res.samples_deg.reserve(iterations);
 
         for (std::size_t i = 0; i < iterations; ++i) {
@@ -128,6 +130,8 @@ public:
                                  double      target_deg      = 90.0,
                                  std::uint8_t acc            = 200) {
         P3Result res;
+        if (!samples_per_rpm || rpms.empty()) return res;
+        for (auto rpm : rpms) if (!exact_target(target_deg, {rpm, acc})) return res;
 
         for (auto rpm : rpms) {
             std::vector<double> errs;
@@ -147,6 +151,7 @@ public:
                 res.rms_error_deg.push_back(rms_(errs));
             } else {
                 res.failed_rpms.push_back(rpm);
+                return res;
             }
         }
         res.ok = !res.rpm_samples.empty();
@@ -163,36 +168,26 @@ public:
         res.rpm        = rpm;
         res.duration_s = duration_s;
 
-        // Setup: move to start (blocking).
-        if (!motor_.write(0.0, MoveParams{rpm, acc},
-                          /*blocking=*/true).ok()) {
-            return res;
-        }
+        const MoveParams mp{rpm, acc};
+        if (!valid_seconds(duration_s) || !valid_seconds(sample_interval_s) ||
+            !exact_target(0, mp) || !exact_target(sweep_deg, mp) ||
+            motor_.firmware_target_for(0) == motor_.firmware_target_for(sweep_deg)) return res;
+        if (!motor_.write(0, mp).ok() || !motor_.write(sweep_deg, mp, false).ok()) return res;
 
-        // Dispatch the sweep without waiting for completion, then sample.
-        const auto disp = motor_.dispatch_write(sweep_deg,
-                                                MoveParams{rpm, acc});
-        if (disp != Transport::Status::OK) return res;
-
-        std::vector<double> samples;
-        const std::uint64_t deadline_us = now_us_() +
-            static_cast<std::uint64_t>(duration_s * 1'000'000.0);
-        while (now_us_() < deadline_us) {
+        const auto deadline = detail::deadline_after(to_us(duration_s));
+        double sum_squares = 0;
+        while (detail::remaining_us(deadline)) {
             const auto er = motor_.error();
-            if (!er.ok()) break;
-            samples.push_back(std::abs(er.value));
-            sleep_us_(static_cast<std::uint64_t>(sample_interval_s * 1'000'000.0));
+            if (!er.ok() || !std::isfinite(er.value)) return res;
+            ++res.samples;
+            res.max_follow_err_deg = std::max(res.max_follow_err_deg, std::abs(er.value));
+            sum_squares += er.value * er.value;
+            sleep_us_(std::min(to_us(sample_interval_s), detail::remaining_us(deadline)));
         }
-
-        if (!samples.empty()) {
-            res.max_follow_err_deg = samples[0];
-            for (double v : samples) {
-                if (v > res.max_follow_err_deg) res.max_follow_err_deg = v;
-            }
-            res.rms_follow_err_deg = rms_(samples);
-        }
-        res.samples = samples.size();
-        res.ok      = true;
+        if (!res.samples || !std::isfinite(sum_squares)) return res;
+        res.rms_follow_err_deg = std::sqrt(sum_squares / static_cast<double>(res.samples));
+        res.ok = motor_.wait_for_position(motor_.encoder_target_for(sweep_deg), 50, 5'000'000)
+                 == MotorStatusEx::OK;
         return res;
     }
 
@@ -206,39 +201,34 @@ public:
         S2Result res;
         res.target_rpm = target_rpm;
         res.accs       = accs;
-        res.time_to_target_ms.reserve(accs.size());
+        res.time_to_target_ms.assign(accs.size(), -1.0);
+        const auto& limit = motor_.speed_limits();
+        if (!target_rpm || target_rpm > 3000 || accs.empty() || !samples_per_acc ||
+            !valid_seconds(sample_interval_s) || (cool_s != 0 && !valid_seconds(cool_s)) ||
+            motor_.position_limits().enabled || (limit.enabled && target_rpm > limit.max_rpm))
+            return res;
 
         RawDriver& raw = motor_.raw();
-
-        for (auto acc : accs) {
-            // Stop the motor (rpm=0, max acc) and let it settle.
-            (void)raw.move_speed(0, 255, Direction::CW);
-            sleep_us_(static_cast<std::uint64_t>(cool_s * 1'000'000.0));
-
-            // Start the ramp.
-            const auto r = raw.move_speed(target_rpm, acc, Direction::CW);
-            if (!r.ok()) {
-                res.time_to_target_ms.push_back(-1.0);
-                continue;
-            }
-
-            const std::uint64_t t0 = now_us_();
-            double reached_ms = -1.0;
-            for (std::size_t i = 0; i < samples_per_acc; ++i) {
-                const auto sr = raw.read_speed_rpm();
-                if (!sr.ok()) break;
-                const std::uint16_t v = static_cast<std::uint16_t>(std::abs(sr.value));
-                if (v > res.max_observed_rpm) res.max_observed_rpm = v;
-                if (v >= static_cast<std::uint16_t>(target_rpm * 0.95)) {
-                    reached_ms = static_cast<double>(now_us_() - t0) / 1000.0;
-                    break;
+        for (std::size_t k = 0; k < accs.size(); ++k) {
+            if (!raw.stop_speed_and_wait()) return res;
+            sleep_us_(to_us(cool_s));
+            const auto started = raw.move_speed(target_rpm, accs[k], Direction::CW);
+            const auto t0 = detail::monotonic_us();
+            if (started.ok() && started.value) {
+                for (std::size_t i = 0; i < samples_per_acc; ++i) {
+                    const auto sr = raw.read_speed_rpm();
+                    if (!sr.ok()) break;
+                    const auto v = static_cast<std::uint16_t>(std::abs(static_cast<int>(sr.value)));
+                    res.max_observed_rpm = std::max(res.max_observed_rpm, v);
+                    if (v * 100 >= target_rpm * 95) {
+                        res.time_to_target_ms[k] = static_cast<double>(detail::monotonic_us() - t0) / 1000;
+                        break;
+                    }
+                    if (i + 1 < samples_per_acc) sleep_us_(to_us(sample_interval_s));
                 }
-                sleep_us_(static_cast<std::uint64_t>(sample_interval_s * 1'000'000.0));
             }
-            res.time_to_target_ms.push_back(reached_ms);
-
-            // Bring the motor back to rest before the next acc value.
-            (void)raw.move_speed(0, 255, Direction::CW);
+            // Even a lost start ACK may have left a velocity command active.
+            if (!raw.stop_speed_and_wait() || res.time_to_target_ms[k] < 0) return res;
         }
         res.ok = true;
         return res;
@@ -247,9 +237,15 @@ public:
     // ─── convenience: run everything ───────────────────────────────
     SuiteResult run_mvp() {
         SuiteResult s;
-        s.p1 = run_p1_precision();        sleep_us_(200'000);
-        s.p3 = run_p3_error_vs_rpm();     sleep_us_(200'000);
-        s.p5 = run_p5_follow_error();     sleep_us_(200'000);
+        s.p1 = run_p1_precision();
+        if (!s.p1.ok) return s;
+        sleep_us_(200'000);
+        s.p3 = run_p3_error_vs_rpm();
+        if (!s.p3.ok) return s;
+        sleep_us_(200'000);
+        s.p5 = run_p5_follow_error();
+        if (!s.p5.ok) return s;
+        sleep_us_(200'000);
         s.s2 = run_s2_acceleration();
         return s;
     }
@@ -281,11 +277,19 @@ private:
         return std::sqrt(s / static_cast<double>(v.size()));
     }
 
-    static std::uint64_t now_us_() noexcept {
-        struct timespec ts;
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000ull
-             + static_cast<std::uint64_t>(ts.tv_nsec) / 1000ull;
+    bool exact_target(double angle, MoveParams mp) const noexcept {
+        const auto plan = motor_.prepare_absolute(angle, mp);
+        const auto& pos = motor_.position_limits();
+        return plan.status == MotorStatusEx::OK && plan.value.params.rpm == mp.rpm &&
+               (!pos.enabled || (angle >= pos.min_deg && angle <= pos.max_deg));
+    }
+
+    static bool valid_seconds(double seconds) noexcept {
+        return std::isfinite(seconds) && seconds >= 1e-6 && seconds * 1e6 < 0x1p63;
+    }
+
+    static std::uint64_t to_us(double seconds) noexcept {
+        return static_cast<std::uint64_t>(seconds * 1e6);
     }
 
     static void sleep_us_(std::uint64_t us) noexcept {

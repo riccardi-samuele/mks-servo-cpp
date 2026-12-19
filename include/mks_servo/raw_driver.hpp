@@ -252,6 +252,22 @@ public:
         return ack_to_bool(r);
     }
 
+    // A stop ACK can mean deceleration just started. Require measured
+    // zero speed before starting the next velocity experiment.
+    bool stop_speed_and_wait(std::uint8_t acc = 255) noexcept {
+        const auto stop = move_speed(0, acc);
+        if (!stop.ok() || !stop.value) return false;
+        const auto deadline = detail::deadline_after(1'000'000);
+        while (detail::remaining_us(deadline)) {
+            const timespec pause{0, 10'000'000};
+            ::nanosleep(&pause, nullptr);
+            const auto speed = read_speed_rpm();
+            if (!speed.ok()) return false;
+            if (speed.value == 0) return true;
+        }
+        return false;
+    }
+
     // ─── Move commands (fire-and-forget) ─────────────────────────
     //
     // No ack read. Returns the write-side Transport::Status only. The motor

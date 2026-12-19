@@ -19,6 +19,9 @@
 #include <vector>
 
 #include "mks_servo/motor.hpp"
+#include "mks_servo/characterize.hpp"
+#include "mks_servo/profile.hpp"
+#include "mks_servo/envelope.hpp"
 #include "mks_servo/protocol.hpp"
 #include "mks_servo/raw_driver.hpp"
 #include "mks_servo/transport.hpp"
@@ -583,4 +586,136 @@ TEST_CASE("A missed encoder sample breaks the consecutive window") {
     peer.join();
     CHECK(reads.load() == 4);
     ::close(p.peer_fd);
+}
+
+TEST_CASE("Incomplete characterization never passes with no measurements") {
+    Transport t;
+    RawDriver d(t);
+    Motor m(d);
+    mks_servo::CharacterizationSuite suite(m);
+    CHECK_FALSE(suite.run_p1_precision(0, 0).ok);
+    CHECK_FALSE(suite.run_p3_error_vs_rpm({100}, 0).ok);
+    CHECK_FALSE(suite.run_s2_acceleration(600, {100}, 1, 0.001, 0).ok);
+    CHECK_FALSE(suite.run_s2_acceleration(600, {}, 1, 0.001, 0).ok);
+    CHECK_FALSE(suite.run_p5_follow_error().ok);
+}
+
+TEST_CASE("Velocity measurements require a start, measured speed and a stop ACK") {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        auto p = make_paired_transport();
+        RawDriver d(p.transport, 1, 50000);
+        Motor m(d);
+        mks_servo::CharacterizationSuite suite(m);
+        std::atomic<int> stops{0};
+        std::thread peer([&]{
+            bool moving = false;
+            for (int i = 0; i < 6; ++i) {
+                auto req = read_n(p.peer_fd, 3, 150);
+                if (req.size() != 3) break;
+                if (req[2] == 0xf6) {
+                    auto data = read_n(p.peer_fd, 4);
+                    if (data.size() != 4) break;
+                    const bool stop = data[0] == 0 && data[1] == 0;
+                    if (stop) ++stops;
+                    const bool refuse = (!stop && scenario == 1) || (stops == 2 && scenario == 3);
+                    std::uint8_t ack[]{0xfb,1,0xf6,static_cast<std::uint8_t>(!refuse),0};
+                    ack[4] = mks_servo::checksum8(ack, 4);
+                    mock_write(p.peer_fd, ack, 5);
+                    moving = !stop && !refuse;
+                    if (stops == 2 && refuse) break;
+                } else {
+                    CHECK(req[2] == 0x32);
+                    (void)read_n(p.peer_fd, 1);
+                    std::uint8_t speed[]{0xfb,1,0x32,0,static_cast<std::uint8_t>(!moving || scenario == 2 ? 0 : 100),0};
+                    speed[5] = mks_servo::checksum8(speed, 5);
+                    mock_write(p.peer_fd, speed, 6);
+                    if (stops == 2) break;
+                }
+            }
+        });
+        auto r = suite.run_s2_acceleration(100, {100}, 1, 0.001, 0);
+        peer.join();
+        CHECK(stops.load() == 2);
+        CHECK(r.ok == (scenario == 0));
+        ::close(p.peer_fd);
+    }
+}
+
+TEST_CASE("Limited travel blocks velocity tests and invalid profiles cause no flash writes") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 1000);
+    Motor m(d);
+    m.set_position_limits(-180, 180);
+    mks_servo::CharacterizationSuite suite(m);
+    CHECK_FALSE(suite.run_s2_acceleration(100, {100}, 1, 0.001, 0).ok);
+    CHECK_FALSE(mks_servo::auto_calibrate(m).valid);
+    mks_servo::Profile profile{};
+    profile.current_limits.max_ma = 500;
+    auto r = mks_servo::apply_profile_to_firmware(profile, d);
+    CHECK(r.t_status == Transport::Status::InvalidArg);
+    CHECK(read_n(p.peer_fd, 1, 0).empty());
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("P5 loses validity when angle feedback is lost after a confirmed start") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 50000);
+    Motor m(d);
+    mks_servo::CharacterizationSuite suite(m);
+    std::thread peer([&]{
+        const std::uint8_t ack[]{0xfb,1,0xf5,1,0xf2};
+        (void)read_n(p.peer_fd, 11);
+        mock_write(p.peer_fd, ack, 5);
+        for (int i = 0; i < 2; ++i) {
+            (void)read_n(p.peer_fd, 4);
+            const auto response = make_encoder_response(0);
+            mock_write(p.peer_fd, response.data(), response.size());
+        }
+        (void)read_n(p.peer_fd, 11);
+        mock_write(p.peer_fd, ack, 5);
+        const auto req = read_n(p.peer_fd, 4);
+        REQUIRE(req.size() == 4);
+        CHECK(req[2] == 0x39);
+    });
+    const auto p5 = suite.run_p5_follow_error(60, 0.1);
+    peer.join();
+    CHECK_FALSE(p5.ok);
+    CHECK(p5.samples == 0);
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("A cache miss never starts a calibration without permission") {
+    auto p = make_paired_transport();
+    RawDriver d(p.transport, 1, 1000);
+    Motor m(d);
+    CHECK_FALSE(mks_servo::auto_calibrate_cached(m, "").valid);
+    CHECK(read_n(p.peer_fd, 1, 0).empty());
+    ::close(p.peer_fd);
+}
+
+TEST_CASE("Quarter-turn preparation is offset independent across the encoder range") {
+    Transport t;
+    RawDriver d(t);
+    Motor m(d);
+    for (double ratio : {0.5, 1.0, 4.0}) {
+        m.set_gear_ratio(ratio);
+        for (std::int64_t start : {-9000000000LL, -4096LL, 0LL, 4096LL, 9000000000LL}) {
+            m.set_origin_offset_counts(start);
+            for (int sign : {-1, 1}) {
+                const auto rel = m.prepare_relative(90.0 * sign, start);
+                const auto abs = m.prepare_absolute(90.0 * sign);
+                REQUIRE(rel.ok());
+                REQUIRE(abs.ok());
+                const auto delta = static_cast<std::int32_t>(4096 * ratio * sign);
+                CHECK(rel.value.wire_counts == delta);
+                CHECK(abs.value.wire_counts == delta);
+                CHECK(rel.value.encoder_target == start + delta);
+                CHECK(abs.value.encoder_target == start + delta);
+            }
+        }
+    }
+    m.set_origin_offset_counts((1LL << 47) - 1);
+    CHECK_FALSE(m.prepare_absolute(1.0).ok());
+    m.set_origin_offset_counts(-(1LL << 47));
+    CHECK_FALSE(m.prepare_absolute(-1.0).ok());
 }
