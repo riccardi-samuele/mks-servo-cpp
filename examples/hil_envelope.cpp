@@ -296,7 +296,7 @@ static void run_test2_acc_sweep(Motor& m, EnvelopeReport& rep) {
     rep.t2_valid = all_valid;
 }
 
-static void run_test3_max_rpm(RawDriver& raw, EnvelopeReport& rep) {
+static bool run_test3_max_rpm(RawDriver& raw, EnvelopeReport& rep) {
     std::printf("[3/6] MAX RPM (steady, plateau detection, acc=255)...\n");
     std::fflush(stdout);
     const std::uint16_t cmds[] = {300, 600, 900, 1200, 1500, 1800, 2100, 2400, 2700, 3000};
@@ -305,9 +305,10 @@ static void run_test3_max_rpm(RawDriver& raw, EnvelopeReport& rep) {
     bool any_valid = false;
     for (std::uint16_t c : cmds) {
         auto mv = raw.move_speed(c, /*acc=*/255, Direction::CW);
-        if (!mv.ok()) {
+        if (!mv.ok() || !mv.value) {
             std::printf("       cmd=%4d:  move_speed FAILED\n", (int)c);
-            continue;
+            (void)raw.stop_speed_and_wait();
+            return false;
         }
         const double real = measure_rpm_plateau(raw);
         rep.t3_cmds.push_back(c);
@@ -325,15 +326,18 @@ static void run_test3_max_rpm(RawDriver& raw, EnvelopeReport& rep) {
             prev_real = real;
         } else {
             std::printf("       cmd=%4d:  no plateau\n", (int)c);
+            (void)raw.stop_speed_and_wait();
+            return false;
         }
     }
-    raw.move_speed(0, 255, Direction::CW);
+    if (!raw.stop_speed_and_wait()) return false;
     sleep_ms(600);
     rep.t3_knee_cmd = knee;
     rep.t3_valid = any_valid;
     std::printf("       >>> max steady RPM: %.0f", rep.t3_max_steady_rpm);
     if (knee) std::printf("  (knee at cmd=%d)", (int)knee);
     std::printf("\n");
+    return any_valid;
 }
 
 static void run_test4_rpm_sweep(Motor& m, EnvelopeReport& rep) {
@@ -681,7 +685,7 @@ int main(int argc, char** argv) {
     run_test4_rpm_sweep(m, rep);
     run_test5_overshoot(m, rep);
     run_test6_soak(m, rep);
-    run_test3_max_rpm(raw, rep);
+    if (!run_test3_max_rpm(raw, rep)) return 5;
     const std::uint64_t total_end = now_us();
     std::printf("\ntotal runtime: %.1f s\n",
         static_cast<double>(total_end - total_start) / 1e6);

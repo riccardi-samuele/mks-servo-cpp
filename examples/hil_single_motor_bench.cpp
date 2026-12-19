@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
                 static_cast<double>(sanity.value) * 360.0 / 16384.0);
 
     Motor m(raw, Mechanical{1.0, 0});
-    m.set_origin();
+    if (!m.set_origin().ok()) return 8;
     sleep_ms(100);
 
     // ── 7. t_90deg sweep ──────────────────────────────────────────────

@@ -20,9 +20,8 @@
 //
 //   2. SYMMETRIC "encoder-stable" settle after EVERY motor's move
 //      (not just one of them). Polling read_encoder_addition until
-//      consecutive reads agree confirms that the load has actually
-//      reached its rest state, not just that the firmware declared
-//      Stopped. Applying the wait asymmetrically (e.g. only after M0)
+//      consecutive reads agree estimates standstill at the encoder.
+//      It cannot prove the external load is stationary. Applying the wait asymmetrically (e.g. only after M0)
 //      makes the two motors behave differently even when they're
 //      identical hardware — because M0 has time to settle but M1 does
 //      not.
@@ -40,6 +39,8 @@
 //     offset, but does NOT drift cycle-over-cycle.
 
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -64,44 +65,56 @@ static void sleep_ms(int ms) {
     ::nanosleep(&ts, nullptr);
 }
 
-// Poll the motor's encoder until N consecutive reads agree to within
-// 2 counts (= 0.044°), capped at settle_cap_ms. This confirms the
-// compliant load has come to rest. Default tuning (poll=15, n=3) is
-// the conservative safe choice on heavy detented loads. (poll=5, n=2)
-// is the aggressive mode for lighter loads or once the calling
-// application has validated its specific mechanism with the
-// conservative setting first.
-static double wait_until_stable(RawDriver& d,
-                                int settle_cap_ms,
-                                int poll_ms       = 15,
-                                int consec_needed = 3) {
-    auto t_start = now_us();
-    std::int64_t prev = d.read_encoder_addition().value;
+// Require a narrow encoder range across the entire observation
+// window. Pairwise differences alone can mask steady drift.
+static bool wait_until_stable(Motor& m, double target, int cap_ms, int poll_ms,
+                              int needed, double& elapsed_ms, double& position) {
+    const auto start = now_us();
+    const auto deadline = start + static_cast<std::uint64_t>(cap_ms) * 1000;
+    const auto expected = m.encoder_target_for(target);
+    std::int64_t lo = 0, hi = 0;
     int stable = 0;
-    while (stable < consec_needed) {
+    while (const auto budget = detail::remaining_us(deadline)) {
+        const auto e = m.raw().read_encoder_addition(budget);
+        if (!e.ok() || !detail::remaining_us(deadline)) return false;
+        if (std::abs(e.value - expected) > 50) stable = 0;
+        else {
+            lo = stable ? std::min(lo, e.value) : e.value;
+            hi = stable ? std::max(hi, e.value) : e.value;
+            if (hi - lo > 2) {
+                stable = 0;
+                hi = lo = e.value;
+            }
+            if (++stable >= needed) {
+                elapsed_ms = static_cast<double>(now_us() - start) / 1000;
+                position = m.counts_to_angle(e.value);
+                return true;
+            }
+        }
+        if (detail::remaining_us(deadline) <= static_cast<std::uint64_t>(poll_ms) * 1000)
+            return false;
         sleep_ms(poll_ms);
-        const std::int64_t cur = d.read_encoder_addition().value;
-        if (std::abs(cur - prev) <= 2) ++stable;
-        else                            stable = 0;
-        prev = cur;
-        if ((now_us() - t_start) > static_cast<std::uint64_t>(settle_cap_ms) * 1000)
-            break;
     }
-    return static_cast<double>(now_us() - t_start) / 1000.0;
-}
-
-static double counts_to_deg(std::int64_t counts) {
-    return static_cast<double>(counts) * 360.0 / 16384.0;
+    return false;
 }
 
 int main(int argc, char** argv) {
-    const int N           = (argc > 1) ? std::atoi(argv[1]) : 20;
-    const double step_deg = (argc > 2) ? std::atof(argv[2]) : 90.0;
-    const int settle_cap  = (argc > 3) ? std::atoi(argv[3]) : 500;
-    const int rpm         = (argc > 4) ? std::atoi(argv[4]) : 800;
-    const int acc         = (argc > 5) ? std::atoi(argv[5]) : 255;
-    const int poll_ms     = (argc > 6) ? std::atoi(argv[6]) : 15;
-    const int consec      = (argc > 7) ? std::atoi(argv[7]) : 3;
+    // Reject invalid input before opening either bus.
+    int N = 20, settle_cap = 500, rpm = 800, acc = 255, poll_ms = 15, consec = 3;
+    double step_deg = 90;
+    auto parse = [&](int index, auto& value) {
+        if (index >= argc) return true;
+        const char* end = argv[index] + std::strlen(argv[index]);
+        const auto parsed = std::from_chars(argv[index], end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    if (argc > 8 || !parse(1, N) || !parse(2, step_deg) || !parse(3, settle_cap) ||
+        !parse(4, rpm) || !parse(5, acc) || !parse(6, poll_ms) || !parse(7, consec) ||
+        N <= 0 || !std::isfinite(step_deg) || step_deg == 0 || rpm < 1 || rpm > 3000 ||
+        acc < 0 || acc > 255 || poll_ms < 1 || settle_cap <= poll_ms || consec < 2) {
+        std::fprintf(stderr, "Invalid motion or sampling arguments\n");
+        return 1;
+    }
 
     Transport t0, t1;
     if (t0.open("/dev/ttyUSB0", 256000) != Transport::Status::OK) {
@@ -112,24 +125,25 @@ int main(int argc, char** argv) {
     }
     RawDriver d0(t0, 1), d1(t1, 1);
 
-    // Clean state on both before starting.
-    d0.emergency_stop(); d1.emergency_stop();
+    Motor m0(d0), m1(d1);
+    const MoveParams mp{static_cast<std::uint16_t>(rpm), static_cast<std::uint8_t>(acc)};
+    if (!m0.prepare_absolute(step_deg, mp).ok()) return 1;
+
+    const auto stop0 = d0.emergency_stop();
+    const auto stop1 = d1.emergency_stop();
+    if (!stop0.ok() || !stop0.value || !stop1.ok() || !stop1.value) return 2;
     sleep_ms(300);
-    if (d0.read_protect_status().value) d0.release_protection();
-    if (d1.read_protect_status().value) d1.release_protection();
-    if (!d0.enable(true).ok() || !d1.enable(true).ok()) {
-        std::fprintf(stderr, "enable failed on at least one motor\n"); return 2;
+    for (auto* driver : {&d0, &d1}) {
+        const auto stall = driver->read_protect_status();
+        if (!stall.ok() || stall.value) return 2;
+    }
+    for (auto* driver : {&d0, &d1}) {
+        const auto enabled = driver->enable(true);
+        if (!enabled.ok() || !enabled.value) return 2;
     }
     sleep_ms(100);
-
-    Motor m0(d0, Mechanical{1.0, 0});
-    Motor m1(d1, Mechanical{1.0, 0});
-    m0.set_origin();
-    m1.set_origin();
+    if (!m0.set_origin().ok() || !m1.set_origin().ok()) return 2;
     sleep_ms(100);
-
-    const MoveParams mp{static_cast<std::uint16_t>(rpm),
-                        static_cast<std::uint8_t>(acc)};
 
     std::printf("=== two-motor sequential soak on compliant load ===\n");
     std::printf("    N=%d  step=%.1f deg  rpm=%d  acc=%d  settle_cap=%d ms  poll=%d ms x %d reads\n",
@@ -137,7 +151,6 @@ int main(int argc, char** argv) {
     std::printf("    %-3s %-7s %-10s %-9s %-10s %-9s %-9s\n",
                 "i", "dir", "m0_ms", "m0_pos", "m1_ms", "m1_pos", "settle");
 
-    int m0_fail = 0, m1_fail = 0;
     std::vector<double> cycle_ms;
     double m0_target = 0, m1_target = 0;
     const auto t_start_total = now_us();
@@ -154,22 +167,24 @@ int main(int argc, char** argv) {
         auto r0 = m0.write(m0_target, mp, /*blocking=*/true,
                            /*tol_counts=*/50, /*timeout_us=*/3'000'000);
         const double dt0 = static_cast<double>(now_us() - t_m0) / 1000.0;
-        t0.drain_input();
-        const double s0  = wait_until_stable(d0, settle_cap, poll_ms, consec);
-        const double pos0 = counts_to_deg(d0.read_encoder_addition().value);
+        double s0 = 0, pos0 = 0;
+        if (!r0.ok() || !wait_until_stable(m0, m0_target, settle_cap, poll_ms, consec, s0, pos0)) {
+            std::fprintf(stderr, "M0 motion or settling failed at cycle %d\n", i);
+            return 3;
+        }
 
         // ── motor 1 ───────────────────────────────────────────────
         const auto t_m1 = now_us();
         auto r1 = m1.write(m1_target, mp, /*blocking=*/true,
                            /*tol_counts=*/50, /*timeout_us=*/3'000'000);
         const double dt1 = static_cast<double>(now_us() - t_m1) / 1000.0;
-        t1.drain_input();
-        const double s1  = wait_until_stable(d1, settle_cap, poll_ms, consec);
-        const double pos1 = counts_to_deg(d1.read_encoder_addition().value);
+        double s1 = 0, pos1 = 0;
+        if (!r1.ok() || !wait_until_stable(m1, m1_target, settle_cap, poll_ms, consec, s1, pos1)) {
+            std::fprintf(stderr, "M1 motion or settling failed at cycle %d\n", i);
+            return 3;
+        }
 
         cycle_ms.push_back(static_cast<double>(now_us() - t_c0) / 1000.0);
-        if (r0.status != MotorStatusEx::OK) ++m0_fail;
-        if (r1.status != MotorStatusEx::OK) ++m1_fail;
 
         std::printf("    %-3d %+6.1f  %7.1f  %+8.2f   %7.1f  %+8.2f   %4.0f+%4.0f\n",
                     i, dir, dt0, pos0, dt1, pos1, s0, s1);
@@ -186,7 +201,6 @@ int main(int argc, char** argv) {
 
     std::printf("\n  total wall: %.2f s   |   per cycle: %.1f ms (σ %.1f)\n",
                 total / 1000.0, mean, sigma);
-    std::printf("  per move:   %.1f ms   |   fails:  m0=%d  m1=%d  out of %d each\n",
-                total / (2.0 * N), m0_fail, m1_fail, N);
-    return (m0_fail || m1_fail) ? 1 : 0;
+    std::printf("  per move:   %.1f ms\n", total / (2.0 * N));
+    return 0;
 }

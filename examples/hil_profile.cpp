@@ -82,7 +82,8 @@ int main(int argc, char** argv) {
     if (t.open(dev, prof.transport.baud) != Transport::Status::OK) return 1;
     RawDriver raw(t, prof.config.slave_addr);
     Motor m(raw, Mechanical{prof.mechanical});
-    raw.enable(true);
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) return 2;
     if (!m.set_origin().ok()) return 2;
 
     // Apply the in-memory parts of the profile.

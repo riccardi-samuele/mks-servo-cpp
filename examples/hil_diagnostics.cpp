@@ -66,7 +66,8 @@ int main(int argc, char** argv) {
     }
     RawDriver raw(t, static_cast<std::uint8_t>(addr));
     Motor m(raw, Mechanical{1.0, 0});
-    raw.enable(true);
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) return 2;
     if (!m.set_origin().ok()) {
         std::fprintf(stderr, "set_origin failed\n");
         return 2;

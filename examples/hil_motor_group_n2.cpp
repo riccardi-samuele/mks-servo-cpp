@@ -155,14 +155,12 @@ int main(int argc, char** argv) {
     Result<bool> en_per[2];
     auto en = g.enable_all(true, en_per);
     std::printf("  aggregate: ok=%d value=%d\n", en.ok(), (int)en.value);
-    bool any_enabled = false;
     for (std::size_t i = 0; i < g.size(); ++i) {
         std::printf("  motor[%zu]: ok=%d firmware_ack=%d\n",
                     i, en_per[i].ok(), (int)en_per[i].value);
-        any_enabled = any_enabled || (en_per[i].ok() && en_per[i].value);
     }
-    if (!any_enabled) {
-        std::fprintf(stderr, "no motor enabled; aborting\n");
+    if (!en.ok() || !en.value) {
+        std::fprintf(stderr, "enable incomplete, aborting\n");
         return 3;
     }
 
@@ -175,6 +173,7 @@ int main(int argc, char** argv) {
         auto o = g[i].set_origin();
         std::printf("  motor[%zu]: status=%s value=%d\n",
                     i, status_text(o.status), (int)o.value);
+        if (!o.ok()) return 4;
     }
 
     // ── 5. N rounds of synchronized move_all (gentle params) ─────────

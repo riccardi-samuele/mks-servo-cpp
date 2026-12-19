@@ -81,7 +81,8 @@ int main(int argc, char** argv) {
     if (t.open(dev, 256000) != Transport::Status::OK) return 1;
     RawDriver raw(t, static_cast<std::uint8_t>(addr));
     Motor m(raw, Mechanical{1.0, 0});
-    raw.enable(true);
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) return 2;
     if (!m.set_origin().ok()) return 2;
     Diagnostics d(m);
 
@@ -95,9 +96,10 @@ int main(int argc, char** argv) {
                     label, auto_clear ? "true" : "false");
         m.set_auto_clear_protection(auto_clear);
         // Make sure we start clean.
-        d.clear_protection();
+        const auto cleared = d.clear_protection();
+        if (!cleared.ok() || !cleared.value) return false;
         sleep_ms(100);
-        m.set_origin();
+        if (!m.set_origin().ok()) return false;
 
         for (int i = 0; i < 3; ++i) {
             const auto r = m.write(target * ((i % 2) ? -1.0 : 1.0),
@@ -111,10 +113,10 @@ int main(int argc, char** argv) {
                         latched.ok() ? (latched.value ? "yes" : "no") : "?");
             sleep_ms(200);
         }
+        return true;
     };
 
-    run_one("A: no auto-clear", false);
-    run_one("B: with auto-clear", true);
+    if (!run_one("A: no auto-clear", false) || !run_one("B: with auto-clear", true)) return 3;
 
     raw.enable(false);
     t.close();

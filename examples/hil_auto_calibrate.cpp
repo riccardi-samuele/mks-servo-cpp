@@ -1,24 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// HIL example: auto_calibrate() in action. The "library is a toy"
-// pattern — on startup, the motor discovers its own limits in a few
-// seconds, then user code calls m.write(angle) using the discovered
-// recommended params.
-//
-// What this prints is exactly what env stores: latency, max steady
-// RPM, the most aggressive params that pass a mini-soak, observed 90°
-// time, overshoot. Persist the resulting Envelope to disk if you want
-// instant subsequent startups (the struct is plain-old-data, just
-// memcpy it to a file — recharacterise when load/supply/motor changes).
-//
-// Setup:
-//   - Motor enabled-capable (responds to ENABLE with firmware_ack=1)
-//   - Shaft FREE or under a load that tolerates ~3 full revolutions
-//     during the max-RPM probe
-//   - Supply within MKS spec
-//
-// Usage: hil_auto_calibrate [device] [addr]
-// Defaults: /dev/ttyUSB0  1
+// HIL characterization and demonstration moves. Requires unrestricted
+// rotation. Velocity probes may cover hundreds of revolutions. Pass
+// --no-cache to force a new measurement after changing the setup.
+// Usage: hil_auto_calibrate [device] [addr] [--no-cache]
 
 #include <cstdint>
 #include <cstdio>
@@ -111,14 +96,8 @@ int main(int argc, char** argv) {
                 use_cache ? "_cached" : " (forced)");
     std::fflush(stdout);
 
-    Envelope env = use_cache ? mks_servo::auto_calibrate_cached(m, cache_path)
+    Envelope env = use_cache ? mks_servo::auto_calibrate_cached(m, cache_path, /*allow_motion=*/true)
                              : auto_calibrate(m);
-    if (env.valid && use_cache) {
-        // Save (no-op if auto_calibrate_cached already wrote it from a fresh
-        // calibration; idempotent if it loaded a valid cache).
-        mks_servo::save_envelope(env, cache_path);
-    }
-
     std::printf("\n=== ENVELOPE DISCOVERED ===\n");
     std::printf("valid:                 %s\n", env.valid ? "yes" : "NO");
     std::printf("comms latency:         p50=%.0f us  p99=%.0f us\n",
@@ -134,20 +113,18 @@ int main(int argc, char** argv) {
 
     if (env.valid) {
         std::printf("\n=== Using discovered params for one extra move ===\n");
-        // Enable auto-recovery so a transient firmware refusal (rare
-        // but possible right after aggressive testing) doesn't break
-        // the demo. This is the recommended pattern for "fire and
-        // forget" application code that just wants reliable moves.
-        m.set_auto_clear_protection(true);
         if (!m.set_origin().ok()) {
             std::fprintf(stderr, "set_origin failed before demo move\n");
+            return 5;
         } else {
             // Use the recommended params: this is the "user code"
             // pattern after auto_calibrate.
             auto wr = m.write(90.0,
                 MoveParams{env.recommended_rpm, env.recommended_acc},
                 /*blocking=*/true);
+            if (!wr.ok()) return 5;
             auto pos = m.read();
+            if (!pos.ok()) return 5;
             std::printf("m.write(90, recommended) -> status=%d  pos=%+.3f deg\n",
                 (int)wr.status, pos.ok() ? pos.value : -9999.0);
             // Small inter-move pause: the closed-loop needs ~100ms to
@@ -157,7 +134,9 @@ int main(int argc, char** argv) {
             auto wr2 = m.write(0.0,
                 MoveParams{env.recommended_rpm, env.recommended_acc},
                 /*blocking=*/true);
+            if (!wr2.ok()) return 5;
             auto home = m.read();
+            if (!home.ok()) return 5;
             std::printf("m.write(0, recommended)  -> status=%d  pos=%+.3f deg\n",
                 (int)wr2.status, home.ok() ? home.value : -9999.0);
         }

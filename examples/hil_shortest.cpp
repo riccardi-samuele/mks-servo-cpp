@@ -50,7 +50,8 @@ int main(int argc, char** argv) {
     if (t.open(dev, 256000) != Transport::Status::OK) return 1;
     RawDriver raw(t, static_cast<std::uint8_t>(addr));
     Motor m(raw, Mechanical{1.0, 0});
-    raw.enable(true);
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) return 2;
     if (!m.set_origin().ok()) return 2;
 
     const MoveParams mp{/*rpm=*/600, /*acc=*/200};

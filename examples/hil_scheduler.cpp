@@ -70,7 +70,10 @@ int main() {
     RawDriver  r1(t1, 1);
     Motor      m0(r0, Mechanical{1.0, 0});
     Motor      m1(r1, Mechanical{1.0, 0});
-    r0.enable(true); r1.enable(true);
+    for (auto* driver : {&r0, &r1}) {
+        const auto enabled = driver->enable(true);
+        if (!enabled.ok() || !enabled.value) return 2;
+    }
     sleep_ms(300);
 
     Scheduler sched;

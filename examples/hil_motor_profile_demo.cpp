@@ -82,7 +82,10 @@ int main() {
     Motor B(rB, Mechanical{1.0, 0});
     Motor A(rA, Mechanical{1.0, 0});
     Motor C(rC, Mechanical{1.0, 0});
-    rB.enable(true); rA.enable(true); rC.enable(true);
+    for (auto* driver : {&rB, &rA, &rC}) {
+        const auto enabled = driver->enable(true);
+        if (!enabled.ok() || !enabled.value) return 2;
+    }
     sleep_ms(300);
 
     Scheduler sched;
@@ -94,8 +97,11 @@ int main() {
 
     std::printf("=== Step 1: probe each motor (measure t_90deg) ===\n");
     const double tA_ms = sched.probe_motor(A);
+    if (tA_ms <= 0) return 3;
     const double tB_ms = sched.probe_motor(B);
+    if (tB_ms <= 0) return 3;
     const double tC_ms = sched.probe_motor(C);
+    if (tC_ms <= 0) return 3;
     std::printf("  A t_90deg = %.2f ms\n", tA_ms);
     std::printf("  B t_90deg = %.2f ms\n", tB_ms);
     std::printf("  C t_90deg = %.2f ms\n", tC_ms);

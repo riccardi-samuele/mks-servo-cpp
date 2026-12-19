@@ -86,7 +86,8 @@ int main(int argc, char** argv) {
     RawDriver raw(t, static_cast<std::uint8_t>(addr));
     Motor m(raw, Mechanical{1.0, 0});
 
-    if (!raw.enable(true).ok()) {
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) {
         std::fprintf(stderr, "enable failed\n");
         return 3;
     }

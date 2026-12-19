@@ -59,7 +59,8 @@ int main(int argc, char** argv) {
     }
     RawDriver raw(t, static_cast<std::uint8_t>(addr));
     Motor m(raw, Mechanical{1.0, 0});
-    raw.enable(true);
+    const auto enabled = raw.enable(true);
+    if (!enabled.ok() || !enabled.value) return 2;
     if (!m.set_origin().ok()) {
         std::fprintf(stderr, "set_origin failed\n");
         return 2;
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
                                      /*acc=*/200);
     if (!p1.ok) {
         std::fprintf(stderr, "P1 failed\n");
+        return 3;
     } else {
         std::printf("  samples (deg):");
         for (double s : p1.samples_deg) std::printf(" %+.3f", s);
@@ -98,8 +100,9 @@ int main(int argc, char** argv) {
                                         /*samples_per_rpm=*/5,
                                         /*target=*/90.0,
                                         /*acc=*/200);
-    if (!p3.ok && p3.rpm_samples.empty()) {
-        std::fprintf(stderr, "P3 failed: no RPM completed\n");
+    if (!p3.ok) {
+        std::fprintf(stderr, "P3 incomplete\n");
+        return 3;
     } else {
         std::printf("  %5s  %s\n", "rpm", "rms err [deg]");
         for (std::size_t i = 0; i < p3.rpm_samples.size(); ++i) {
@@ -122,6 +125,7 @@ int main(int argc, char** argv) {
                                         /*acc=*/200);
     if (!p5.ok) {
         std::fprintf(stderr, "P5 failed\n");
+        return 3;
     } else {
         std::printf("  samples:    %zu\n", p5.samples);
         std::printf("  max follow: %.4f°\n", p5.max_follow_err_deg);
@@ -143,6 +147,7 @@ int main(int argc, char** argv) {
                                         /*cool_s=*/1.0);
     if (!s2.ok) {
         std::fprintf(stderr, "S2 failed\n");
+        return 3;
     } else {
         std::printf("  %5s  %s\n", "acc", "time-to-target [ms]");
         for (std::size_t i = 0; i < s2.accs.size(); ++i) {
@@ -155,7 +160,7 @@ int main(int argc, char** argv) {
     }
 
     // Ensure motor is stopped before exit.
-    raw.move_speed(0, 255, mks_servo::Direction::CW);
+    if (!raw.stop_speed_and_wait()) return 4;
     sleep_ms(200);
     raw.enable(false);
     t.close();
